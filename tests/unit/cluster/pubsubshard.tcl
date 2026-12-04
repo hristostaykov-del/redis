@@ -165,8 +165,8 @@ test "Pub/Sub counters: a sharded message in its shard and in the other shards" 
     assert_equal {smessage channel.0 hello} [$replicaclient read]
 
     # The master counts both messages and their deliveries. The replica counts
-    # a message from its master only if it has a shard subscriber: with none
-    # it drops the message at once. The other shards do not get the messages.
+    # both messages too, although it drops the first one for lack of a shard
+    # subscriber, and one delivery. The other shards do not get the messages.
     # A delivery is "*3 $8 smessage $9 channel.0 $5 hello": 4 + 14 + 15 + 11
     # bytes.
     for {set j 0} {$j < 6} {incr j} {
@@ -177,7 +177,7 @@ test "Pub/Sub counters: a sharded message in its shard and in the other shards" 
                 pubsubshard_delivered_messages 2 pubsubshard_delivered_bytes 88]
         } elseif {$j == $replica} {
             set expected [list \
-                pubsubshard_published_messages 1 pubsubshard_published_bytes 5 \
+                pubsubshard_published_messages 2 pubsubshard_published_bytes 10 \
                 pubsubshard_delivered_messages 1 pubsubshard_delivered_bytes 44]
         }
         assert_equal $expected [dict filter [pubsub_traffic [list R $j]] key pubsubshard*]
