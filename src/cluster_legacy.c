@@ -3510,6 +3510,10 @@ int clusterProcessPacket(clusterLink *link) {
             pubsubPublishMessage(channel, message, type == CLUSTERMSG_TYPE_PUBLISHSHARD);
             decrRefCount(channel);
             decrRefCount(message);
+        } else {
+            /* The message is dropped, and it still counts as published. */
+            pubsubCountPublished(type == CLUSTERMSG_TYPE_PUBLISHSHARD,
+                                 ntohl(hdr->data.publish.msg.message_len));
         }
     } else if (type == CLUSTERMSG_TYPE_FAILOVER_AUTH_REQUEST) {
         if (!sender) return 1;  /* We don't know that node. */

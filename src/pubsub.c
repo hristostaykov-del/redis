@@ -712,6 +712,15 @@ int pubsubUnsubscribeAllPatterns(client *c, int notify) {
     return count;
 }
 
+/* Count a published message with a payload of 'len' bytes. The cluster bus
+ * calls it for a message that it drops because this node has no subscriber. */
+void pubsubCountPublished(int sharded, size_t len) {
+    pubsubStats *stats = &server.stat_pubsub;
+    pubsubTotal *published = sharded ? &stats->shard_published : &stats->published;
+    published->messages++;
+    published->bytes += len;
+}
+
 /* Count in 'total' the reply just queued for the subscriber 'c'. 'before' is
  * c->net_output_bytes_curr_cmd as it was before the reply. Nothing is queued
  * for a client that is being closed, and then there is no delivery to count. */
@@ -738,9 +747,7 @@ int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type, 
     if (notification) {
         delivered = pattern_delivered = &stats->notify_delivered;
     } else {
-        pubsubTotal *published = type.shard ? &stats->shard_published : &stats->published;
-        published->messages++;
-        published->bytes += stringObjectLen(message);
+        pubsubCountPublished(type.shard, stringObjectLen(message));
     }
 
     /* Send to clients listening for that channel */
