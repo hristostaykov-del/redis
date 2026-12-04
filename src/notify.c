@@ -174,7 +174,7 @@ static void notifyKeyspaceEventImpl(int type, const char *event, robj *key, int 
         chan = sdscatlen(chan, "__:", 3);
         chan = sdscatsds(chan, key->ptr);
         chanobj = createObject(OBJ_STRING, chan);
-        pubsubPublishMessage(chanobj, eventobj, 0);
+        pubsubPublishKeyspaceNotification(chanobj, eventobj);
         decrRefCount(chanobj);
     }
 
@@ -185,7 +185,7 @@ static void notifyKeyspaceEventImpl(int type, const char *event, robj *key, int 
         chan = sdscatlen(chan, "__:", 3);
         chan = sdscatsds(chan, eventobj->ptr);
         chanobj = createObject(OBJ_STRING, chan);
-        pubsubPublishMessage(chanobj, key, 0);
+        pubsubPublishKeyspaceNotification(chanobj, key);
         decrRefCount(chanobj);
     }
 
@@ -206,7 +206,7 @@ static void notifyKeyspaceEventImpl(int type, const char *event, robj *key, int 
             payload = sdscatlen(payload, "|", 1);
             payload = catSubkeysPayload(payload, subkeys, count);
             robj *payloadobj = createObject(OBJ_STRING, payload);
-            pubsubPublishMessage(chanobj, payloadobj, 0);
+            pubsubPublishKeyspaceNotification(chanobj, payloadobj);
             decrRefCount(chanobj);
             decrRefCount(payloadobj);
         }
@@ -229,7 +229,7 @@ static void notifyKeyspaceEventImpl(int type, const char *event, robj *key, int 
             payload = sdscatlen(payload, "|", 1);
             payload = catSubkeysPayload(payload, subkeys, count);
             robj *payloadobj = createObject(OBJ_STRING, payload);
-            pubsubPublishMessage(chanobj, payloadobj, 0);
+            pubsubPublishKeyspaceNotification(chanobj, payloadobj);
             decrRefCount(chanobj);
             decrRefCount(payloadobj);
         }
@@ -248,7 +248,7 @@ static void notifyKeyspaceEventImpl(int type, const char *event, robj *key, int 
                 chan = sdscatlen(chan, "\n", 1);
                 chan = sdscatsds(chan, subkeys[i]->ptr);
                 chanobj = createObject(OBJ_STRING, chan);
-                pubsubPublishMessage(chanobj, eventobj, 0);
+                pubsubPublishKeyspaceNotification(chanobj, eventobj);
                 decrRefCount(chanobj);
             }
         }
@@ -265,7 +265,7 @@ static void notifyKeyspaceEventImpl(int type, const char *event, robj *key, int 
             chan = sdscatsds(chan, key->ptr);
             chanobj = createObject(OBJ_STRING, chan);
             robj *payloadobj = createObject(OBJ_STRING, catSubkeysPayload(NULL, subkeys, count));
-            pubsubPublishMessage(chanobj, payloadobj, 0);
+            pubsubPublishKeyspaceNotification(chanobj, payloadobj);
             decrRefCount(chanobj);
             decrRefCount(payloadobj);
         }
