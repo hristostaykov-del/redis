@@ -712,14 +712,36 @@ int pubsubUnsubscribeAllPatterns(client *c, int notify) {
     return count;
 }
 
+/* Count in 'total' the reply just queued for the subscriber 'c'. 'before' is
+ * c->net_output_bytes_curr_cmd as it was before the reply. Nothing is queued
+ * for a client that is being closed, and then there is no delivery to count. */
+static inline void pubsubCountDelivery(pubsubTotal *total, client *c, size_t before) {
+    size_t queued = c->net_output_bytes_curr_cmd - before;
+    if (queued == 0) return;
+    total->messages++;
+    total->bytes += queued;
+}
+
 /*
- * Publish a message to all the subscribers.
+ * Publish a message to all the subscribers. 'notification' is 1 for a keyspace
+ * notification, which is counted apart from the messages that users publish.
  */
-int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type) {
+int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type, int notification) {
     int receivers = 0;
     dictEntry *de;
     dictIterator di;
     unsigned int slot = 0;
+    pubsubStats *stats = &server.stat_pubsub;
+    pubsubTotal *delivered = type.shard ? &stats->shard_delivered : &stats->delivered;
+    pubsubTotal *pattern_delivered = &stats->pattern_delivered;
+
+    if (notification) {
+        delivered = pattern_delivered = &stats->notify_delivered;
+    } else {
+        pubsubTotal *published = type.shard ? &stats->shard_published : &stats->published;
+        published->messages++;
+        published->bytes += stringObjectLen(message);
+    }
 
     /* Send to clients listening for that channel */
     if (server.cluster_enabled && type.shard) {
@@ -734,7 +756,10 @@ int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type) 
         dictInitIterator(&iter, clients);
         while ((entry = dictNext(&iter)) != NULL) {
             client *c = dictGetKey(entry);
+            size_t before = c->net_output_bytes_curr_cmd;
             addReplyPubsubMessage(c,channel,message,*type.messageBulk);
+            /* Count before the slot stats call resets the client's bytes. */
+            pubsubCountDelivery(delivered, c, before);
             if (clusterSlotStatsEnabled(CLUSTER_SLOT_STATS_NET))
                 clusterSlotStatsAddNetworkBytesOutForShardedPubSubInternalPropagation(c, slot);
             updateClientMemUsageAndBucket(c);
@@ -766,7 +791,9 @@ int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type) 
             dictInitIterator(&iter, clients);
             while ((entry = dictNext(&iter)) != NULL) {
                 client *c = dictGetKey(entry);
+                size_t before = c->net_output_bytes_curr_cmd;
                 addReplyPubsubPatMessage(c,pattern,channel,message);
+                pubsubCountDelivery(pattern_delivered, c, before);
                 updateClientMemUsageAndBucket(c);
                 receivers++;
             }
@@ -780,7 +807,12 @@ int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type) 
 
 /* Publish a message to all the subscribers. */
 int pubsubPublishMessage(robj *channel, robj *message, int sharded) {
-    return pubsubPublishMessageInternal(channel, message, sharded? pubSubShardType : pubSubType);
+    return pubsubPublishMessageInternal(channel, message, sharded? pubSubShardType : pubSubType, 0);
+}
+
+/* Publish a keyspace notification to all the subscribers. */
+int pubsubPublishKeyspaceNotification(robj *channel, robj *message) {
+    return pubsubPublishMessageInternal(channel, message, pubSubType, 1);
 }
 
 /*-----------------------------------------------------------------------------

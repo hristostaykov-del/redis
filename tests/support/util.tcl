@@ -1371,6 +1371,29 @@ proc punsubscribe {client {channels {}}} {
     consume_subscribe_messages $client punsubscribe $channels
 }
 
+# Return the Pub/Sub traffic counters of INFO that are not zero, as a list of
+# names and values in the order of INFO.
+proc pubsub_traffic {{client r}} {
+    set res {}
+    foreach line [split [{*}$client info stats] "\r\n"] {
+        if {[regexp {^(pubsub\w+_(?:messages|bytes)):(\d+)$} $line -> name value] && $value != 0} {
+            lappend res $name $value
+        }
+    }
+    return $res
+}
+
+# Start a test of the Pub/Sub traffic counters from zero: wait until the
+# subscribers of the earlier tests are gone, then reset the counters.
+proc pubsub_traffic_reset {} {
+    wait_for_condition 50 100 {
+        [s pubsub_clients] == 0
+    } else {
+        fail "Pub/Sub clients are still connected"
+    }
+    r config resetstat
+}
+
 proc debug_digest_value {key} {
     if {[lsearch $::denytags "needs:debug"] >= 0 || $::ignoredigest} {
         return "dummy-digest-value"
