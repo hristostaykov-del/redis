@@ -2999,6 +2999,7 @@ void resetServerStats(void) {
     server.stat_last_eviction_exceeded_time = 0;
     server.stat_keyspace_misses = 0;
     server.stat_keyspace_hits = 0;
+    memset(&server.stat_pubsub, 0, sizeof(server.stat_pubsub));
     server.stat_active_defrag_hits = 0;
     server.stat_active_defrag_misses = 0;
     server.stat_active_defrag_key_hits = 0;
@@ -7175,7 +7176,23 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             "keyspace_misses:%lld\r\n", server.stat_keyspace_misses,
             "pubsub_channels:%llu\r\n", kvstoreSize(server.pubsub_channels),
             "pubsub_patterns:%lu\r\n", dictSize(server.pubsub_patterns),
-            "pubsubshard_channels:%llu\r\n", kvstoreSize(server.pubsubshard_channels),
+            "pubsubshard_channels:%llu\r\n", kvstoreSize(server.pubsubshard_channels)));
+        /* FMTARGS() takes a limited number of arguments, so the section is
+         * printed in several calls. */
+        info = sdscatprintf(info, FMTARGS(
+            "pubsub_published_messages:%lld\r\n", server.stat_pubsub.published.messages,
+            "pubsub_published_bytes:%lld\r\n", server.stat_pubsub.published.bytes,
+            "pubsub_delivered_messages:%lld\r\n", server.stat_pubsub.delivered.messages,
+            "pubsub_delivered_bytes:%lld\r\n", server.stat_pubsub.delivered.bytes,
+            "pubsub_pattern_delivered_messages:%lld\r\n", server.stat_pubsub.pattern_delivered.messages,
+            "pubsub_pattern_delivered_bytes:%lld\r\n", server.stat_pubsub.pattern_delivered.bytes,
+            "pubsubshard_published_messages:%lld\r\n", server.stat_pubsub.shard_published.messages,
+            "pubsubshard_published_bytes:%lld\r\n", server.stat_pubsub.shard_published.bytes,
+            "pubsubshard_delivered_messages:%lld\r\n", server.stat_pubsub.shard_delivered.messages,
+            "pubsubshard_delivered_bytes:%lld\r\n", server.stat_pubsub.shard_delivered.bytes,
+            "pubsub_keyspace_notifications_delivered_messages:%lld\r\n", server.stat_pubsub.notify_delivered.messages,
+            "pubsub_keyspace_notifications_delivered_bytes:%lld\r\n", server.stat_pubsub.notify_delivered.bytes));
+        info = sdscatprintf(info, FMTARGS(
             "latest_fork_usec:%lld\r\n", server.stat_fork_time,
             "total_forks:%lld\r\n", server.stat_total_forks,
             "migrate_cached_sockets:%ld\r\n", dictSize(server.migrate_cached_sockets),

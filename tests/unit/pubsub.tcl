@@ -1530,3 +1530,178 @@ start_server {tags {"pubsub network"}} {
     test_subscribe_small_then_large_oom "psubscribe" "pattern"
     test_subscribe_small_then_large_oom "ssubscribe" "channel"
 }
+
+start_server {tags {"pubsub network external:skip"}} {
+    if {$::singledb} {
+        set db 0
+    } else {
+        set db 9
+    }
+
+    test "Pub/Sub counters: a message with no subscriber counts as published" {
+        pubsub_traffic_reset
+        assert_equal 0 [r publish news hello]
+        assert_equal {pubsub_published_messages 1 pubsub_published_bytes 5} [pubsub_traffic]
+    }
+
+    test "Pub/Sub counters: one delivery for each channel subscriber" {
+        pubsub_traffic_reset
+        set rd1 [redis_deferring_client]
+        set rd2 [redis_deferring_client]
+        set rd3 [redis_deferring_client]
+        subscribe $rd1 {news}
+        subscribe $rd2 {other}
+
+        # A delivery is "*3 $7 message $4 news $5 hello": 4 + 13 + 10 + 11
+        # bytes.
+        assert_equal 1 [r publish news hello]
+        assert_equal [list \
+            pubsub_published_messages 1 pubsub_published_bytes 5 \
+            pubsub_delivered_messages 1 pubsub_delivered_bytes 38 \
+        ] [pubsub_traffic]
+
+        subscribe $rd2 {news}
+        subscribe $rd3 {news}
+        assert_equal 3 [r publish news hello]
+        assert_equal [list \
+            pubsub_published_messages 2 pubsub_published_bytes 10 \
+            pubsub_delivered_messages 4 pubsub_delivered_bytes 152 \
+        ] [pubsub_traffic]
+
+        $rd1 close
+        $rd2 close
+        $rd3 close
+    }
+
+    test "Pub/Sub counters: a pattern delivery is counted apart" {
+        pubsub_traffic_reset
+        set rd1 [redis_deferring_client]
+        set rd2 [redis_deferring_client]
+        psubscribe $rd1 {news*}
+        psubscribe $rd2 {n* other*}
+
+        # "*4 $8 pmessage $5 news* $4 news $5 hello" is 4 + 14 + 11 + 10 + 11
+        # bytes, and the one for the pattern "n*" is 3 bytes shorter.
+        assert_equal 2 [r publish news hello]
+        assert_equal [list \
+            pubsub_published_messages 1 pubsub_published_bytes 5 \
+            pubsub_pattern_delivered_messages 2 pubsub_pattern_delivered_bytes 97 \
+        ] [pubsub_traffic]
+
+        $rd1 close
+        $rd2 close
+    }
+
+    foreach resp {2 3} {
+        if {[lsearch $::denytags "resp3"] >= 0} {
+            if {$resp == 3} {continue}
+        } elseif {$::force_resp3} {
+            if {$resp == 2} {continue}
+        }
+
+        test "Pub/Sub counters: channel and pattern subscribers of one message (RESP$resp)" {
+            pubsub_traffic_reset
+            set rd1 [redis_deferring_client]
+            set rd2 [redis_deferring_client]
+            set rd3 [redis_deferring_client]
+            foreach rd [list $rd1 $rd2 $rd3] {
+                $rd hello $resp
+                $rd read
+            }
+            subscribe $rd1 {news}
+            subscribe $rd2 {news}
+            psubscribe $rd3 {news*}
+
+            # With a payload of 1000 bytes a delivery to a channel subscriber
+            # is 1036 bytes, and the one through the pattern is 1048.
+            assert_equal 3 [r publish news [string repeat x 1000]]
+            assert_equal [list \
+                pubsub_published_messages 1 pubsub_published_bytes 1000 \
+                pubsub_delivered_messages 2 pubsub_delivered_bytes 2072 \
+                pubsub_pattern_delivered_messages 1 pubsub_pattern_delivered_bytes 1048 \
+            ] [pubsub_traffic]
+
+            $rd1 close
+            $rd2 close
+            $rd3 close
+        }
+    }
+
+    test "Pub/Sub counters: a keyspace notification is counted in its own group" {
+        pubsub_traffic_reset
+        r config set notify-keyspace-events KEA
+        r del foo
+        set rd1 [redis_deferring_client]
+        set rd2 [redis_deferring_client]
+        psubscribe $rd1 {__key*}
+        subscribe $rd2 [list "__keyevent@${db}__:set"]
+
+        # The pattern subscriber gets the keyspace and the keyevent message,
+        # 64 bytes each. The channel subscriber gets the keyevent one, 51 bytes.
+        r set foo bar
+        assert_equal [list \
+            pubsub_keyspace_notifications_delivered_messages 3 \
+            pubsub_keyspace_notifications_delivered_bytes 179 \
+        ] [pubsub_traffic]
+
+        r config set notify-keyspace-events ""
+        $rd1 close
+        $rd2 close
+    }
+
+    test "Pub/Sub counters: a publish from a script and from a transaction" {
+        pubsub_traffic_reset
+        set rd1 [redis_deferring_client]
+        subscribe $rd1 {news}
+
+        r eval {redis.call('publish', 'news', 'hello')} 0
+        r multi
+        r publish news hello
+        assert_equal {1} [r exec]
+        assert_equal [list \
+            pubsub_published_messages 2 pubsub_published_bytes 10 \
+            pubsub_delivered_messages 2 pubsub_delivered_bytes 76 \
+        ] [pubsub_traffic]
+
+        $rd1 close
+    }
+
+    test "Pub/Sub counters: a subscriber that is being closed gets no delivery" {
+        pubsub_traffic_reset
+        set limit [lindex [r config get client-output-buffer-limit] 1]
+        r config set client-output-buffer-limit "pubsub 1k 1k 0"
+        set rd1 [redis_deferring_client]
+        subscribe $rd1 {news}
+
+        # The first message takes the subscriber over its output buffer limit,
+        # so the server marks it for closing. The second one finds it still
+        # subscribed. PUBLISH reports a receiver, and nothing is queued for it.
+        r multi
+        r publish news [string repeat x 100000]
+        r publish news hello
+        assert_equal {1 1} [r exec]
+        assert_equal 2 [s pubsub_published_messages]
+        assert_equal 1 [s pubsub_delivered_messages]
+
+        r config set client-output-buffer-limit $limit
+        catch {$rd1 close}
+    }
+
+    test "Pub/Sub counters: CONFIG RESETSTAT sets them to zero" {
+        pubsub_traffic_reset
+        set rd1 [redis_deferring_client]
+        subscribe $rd1 {news}
+        psubscribe $rd1 {news*}
+        ssubscribe $rd1 {snews}
+        r publish news hello
+        r spublish snews hello
+        assert_equal 10 [llength [dict keys [pubsub_traffic]]]
+
+        r config resetstat
+        assert_equal {} [pubsub_traffic]
+        # All twelve counters are in INFO.
+        assert_equal 12 [regexp -all -line {^pubsub\w+_(messages|bytes):0\r?$} [r info stats]]
+
+        $rd1 close
+    }
+}

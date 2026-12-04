@@ -138,6 +138,28 @@ start_server {tags {"pubsubshard external:skip"}} {
 
         $rd close
     }
+
+    test "Pub/Sub counters: a sharded message is counted in the sharded group" {
+        pubsub_traffic_reset
+        set rd1 [redis_deferring_client]
+        set rd2 [redis_deferring_client]
+        set rd3 [redis_deferring_client]
+        ssubscribe $rd1 {news}
+        # A sharded message reaches no regular subscriber and no pattern.
+        subscribe $rd2 {news}
+        psubscribe $rd3 {news*}
+
+        # "*3 $8 smessage $4 news $1000 <payload>" is 4 + 14 + 10 + 1009 bytes.
+        assert_equal 1 [r spublish news [string repeat x 1000]]
+        assert_equal [list \
+            pubsubshard_published_messages 1 pubsubshard_published_bytes 1000 \
+            pubsubshard_delivered_messages 1 pubsubshard_delivered_bytes 1037 \
+        ] [pubsub_traffic]
+
+        $rd1 close
+        $rd2 close
+        $rd3 close
+    }
 }
 
 start_server {tags {"pubsubshard external:skip"}} {
@@ -164,6 +186,38 @@ start_server {tags {"pubsubshard external:skip"}} {
         assert_equal {smessage chan1 hello} [$rd1 read]
         $rd0 SPUBLISH chan1 world
         assert_equal {smessage chan1 world} [$rd1 read]
+    }
+
+    test {Pub/Sub counters: a replica counts a replicated message and its own deliveries} {
+        set rd0 [redis_deferring_client 0]
+        set rd1 [redis_deferring_client -1]
+        subscribe $rd0 {news}
+        subscribe $rd1 {news}
+        ssubscribe $rd1 {snews}
+        $node_0 config resetstat
+        $node_1 config resetstat
+
+        assert_equal 1 [$node_0 publish news hello]
+        assert_equal 0 [$node_0 spublish snews hello]
+        assert_equal {message news hello} [$rd1 read]
+        assert_equal {smessage snews hello} [$rd1 read]
+
+        # The master has a subscriber of the regular channel only.
+        assert_equal [list \
+            pubsub_published_messages 1 pubsub_published_bytes 5 \
+            pubsub_delivered_messages 1 pubsub_delivered_bytes 38 \
+            pubsubshard_published_messages 1 pubsubshard_published_bytes 5 \
+        ] [pubsub_traffic $node_0]
+        # The replica has a subscriber of each channel.
+        assert_equal [list \
+            pubsub_published_messages 1 pubsub_published_bytes 5 \
+            pubsub_delivered_messages 1 pubsub_delivered_bytes 38 \
+            pubsubshard_published_messages 1 pubsubshard_published_bytes 5 \
+            pubsubshard_delivered_messages 1 pubsubshard_delivered_bytes 40 \
+        ] [pubsub_traffic $node_1]
+
+        $rd0 close
+        $rd1 close
     }
 }
 }

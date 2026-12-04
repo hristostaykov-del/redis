@@ -2155,6 +2155,24 @@ typedef enum childInfoType {
 
 typedef struct hotkeyStats hotkeyStats;
 
+/* A running total of Pub/Sub messages and of their bytes. */
+typedef struct pubsubTotal {
+    long long messages;
+    long long bytes;
+} pubsubTotal;
+
+/* Pub/Sub traffic totals, shown in INFO. The bytes of a published message
+ * are its payload. A delivery is one message queued for one subscriber, and
+ * its bytes are the whole reply queued for it. */
+typedef struct pubsubStats {
+    pubsubTotal published;         /* Messages published to channels */
+    pubsubTotal delivered;         /* Their deliveries to channel subscribers */
+    pubsubTotal pattern_delivered; /* Their deliveries to pattern subscribers */
+    pubsubTotal shard_published;   /* Messages published to shard channels */
+    pubsubTotal shard_delivered;   /* Their deliveries */
+    pubsubTotal notify_delivered;  /* Deliveries of keyspace notifications */
+} pubsubStats;
+
 /* A thread sample (wall clock, CPU time, context switches), for diffing. */
 typedef struct cpuSample {
     monotime wall;
@@ -2311,6 +2329,7 @@ struct redisServer {
     monotime stat_last_eviction_exceeded_time;  /* Timestamp of current eviction start, unit us */
     long long stat_keyspace_hits;   /* Number of successful lookups of keys */
     long long stat_keyspace_misses; /* Number of failed lookups of keys */
+    pubsubStats stat_pubsub;        /* Pub/Sub traffic totals */
     long long stat_active_defrag_hits;      /* number of allocations moved */
     long long stat_active_defrag_misses;    /* number of allocations scanned but not moved */
     long long stat_active_defrag_key_hits;  /* number of keys with moved allocations */
@@ -4393,6 +4412,7 @@ int pubsubUnsubscribeShardAllChannels(client *c, int notify);
 void pubsubShardUnsubscribeAllChannelsInSlot(unsigned int slot);
 int pubsubUnsubscribeAllPatterns(client *c, int notify);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
+int pubsubPublishKeyspaceNotification(robj *channel, robj *message);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
 void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk);
 int serverPubsubSubscriptionCount(void);
