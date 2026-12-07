@@ -1604,6 +1604,9 @@ struct redisMemOverhead *getMemoryOverheadData(void) {
     /* Hotkeys memory overhead */
     mem_total += hotkeysGetMemoryUsage(server.hotkeys);
 
+    /* Hot channels memory overhead */
+    mem_total += pubsubHotChannelsMemoryUsage();
+
     mh->overhead_total = mem_total;
     mh->dataset = (zmalloc_used > mem_total) ? (zmalloc_used - mem_total) : 0;
     mh->peak_perc = (float)zmalloc_used*100/mh->peak_allocated;

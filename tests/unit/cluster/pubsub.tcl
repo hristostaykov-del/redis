@@ -64,4 +64,22 @@ test "Pub/Sub counters: every node counts the message, one node its delivery" {
     $rd close
 }
 
+test "PUBSUB HOTCHANNELS: a node lists the channel of a message that it drops" {
+    # Node 1 has no subscriber, so it drops the messages that reach it over
+    # the cluster bus.
+    assert_equal {0 0} [list [s -1 pubsub_channels] [s -1 pubsub_patterns]]
+    R 1 pubsub hotchannels start metrics 3 published-messages delivered-messages delivered-bytes
+    R 0 publish hotchannel hello
+    R 0 publish hotchannel hello
+    wait_for_condition 50 100 {
+        [lsearch -exact [hotchannels_list published-messages channels {R 1}] {hotchannel 2 0}] != -1
+    } else {
+        fail "node 1 listed: [hotchannels_list published-messages channels {R 1}]"
+    }
+    assert_equal {} [hotchannels_list delivered-messages channels {R 1}]
+    assert_equal {} [hotchannels_list delivered-bytes channels {R 1}]
+    assert_equal OK [R 1 pubsub hotchannels stop]
+    assert_equal OK [R 1 pubsub hotchannels reset]
+}
+
 } ;# start_cluster

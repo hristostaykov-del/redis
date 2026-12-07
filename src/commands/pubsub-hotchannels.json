@@ -1,0 +1,337 @@
+{
+    "HOTCHANNELS": {
+        "summary": "Tracks the channels with the most traffic.",
+        "complexity": "O(1) for START, STOP and RESET. O(K) for GET, where K is the number of channels returned.",
+        "group": "pubsub",
+        "since": "8.14.0",
+        "arity": -3,
+        "container": "PUBSUB",
+        "function": "pubsubCommand",
+        "command_flags": [
+            "ADMIN",
+            "NOSCRIPT"
+        ],
+        "command_tips": [
+            "NONDETERMINISTIC_OUTPUT",
+            "REQUEST_POLICY:SPECIAL",
+            "RESPONSE_POLICY:SPECIAL"
+        ],
+        "reply_schema": {
+            "oneOf": [
+                {
+                    "description": "Reply to START and RESET, and to STOP when a session was running.",
+                    "const": "OK"
+                },
+                {
+                    "description": "Reply to STOP when no session is running, and to GET when there is no session.",
+                    "type": "null"
+                },
+                {
+                    "description": "Reply to GET: an array with one map that holds the state of the session and, for regular and for sharded channels, the totals of the session and the selected lists of at most K channels.",
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "tracking-active": {
+                                "type": "integer",
+                                "description": "Whether the session is tracking (1) or has stopped (0)."
+                            },
+                            "sample-ratio": {
+                                "type": "integer",
+                                "description": "The sampling ratio of the session."
+                            },
+                            "collection-start-time-unix-ms": {
+                                "type": "integer",
+                                "description": "Unix timestamp in milliseconds when the session started."
+                            },
+                            "collection-duration-ms": {
+                                "type": "integer",
+                                "description": "Duration of the session in milliseconds."
+                            },
+                            "channels": {
+                                "description": "Totals and lists of the regular channels.",
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "published-messages": {
+                                        "type": "integer",
+                                        "description": "Messages published during the session."
+                                    },
+                                    "delivered-messages": {
+                                        "type": "integer",
+                                        "description": "Deliveries of those messages to channel and pattern subscribers."
+                                    },
+                                    "delivered-bytes": {
+                                        "type": "integer",
+                                        "description": "Bytes of those deliveries."
+                                    },
+                                    "sampled-published-messages": {
+                                        "type": "integer",
+                                        "description": "Sampled messages (only present when the sample ratio is above 1)."
+                                    },
+                                    "sampled-delivered-messages": {
+                                        "type": "integer",
+                                        "description": "Deliveries of the sampled messages (only present when the sample ratio is above 1)."
+                                    },
+                                    "sampled-delivered-bytes": {
+                                        "type": "integer",
+                                        "description": "Bytes of the deliveries of the sampled messages (only present when the sample ratio is above 1)."
+                                    },
+                                    "by-published-messages": {
+                                        "description": "The channels with the largest number of published messages, the largest first (only present when the metric was selected). Each row is a channel name, its total, and the number of clients subscribed to the channel now.",
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "minItems": 3,
+                                            "maxItems": 3,
+                                            "items": [
+                                                {
+                                                    "type": "string",
+                                                    "description": "Channel name."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "The channel's total."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "Current number of subscribers."
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "by-delivered-messages": {
+                                        "description": "The channels with the largest number of deliveries, the largest first (only present when the metric was selected). Each row is a channel name, its total, and the number of clients subscribed to the channel now.",
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "minItems": 3,
+                                            "maxItems": 3,
+                                            "items": [
+                                                {
+                                                    "type": "string",
+                                                    "description": "Channel name."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "The channel's total."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "Current number of subscribers."
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "by-delivered-bytes": {
+                                        "description": "The channels with the largest number of delivered bytes, the largest first (only present when the metric was selected). Each row is a channel name, its total, and the number of clients subscribed to the channel now.",
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "minItems": 3,
+                                            "maxItems": 3,
+                                            "items": [
+                                                {
+                                                    "type": "string",
+                                                    "description": "Channel name."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "The channel's total."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "Current number of subscribers."
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            },
+                            "shard-channels": {
+                                "description": "Totals and lists of the sharded channels.",
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                    "published-messages": {
+                                        "type": "integer",
+                                        "description": "Messages published during the session."
+                                    },
+                                    "delivered-messages": {
+                                        "type": "integer",
+                                        "description": "Deliveries of those messages to channel and pattern subscribers."
+                                    },
+                                    "delivered-bytes": {
+                                        "type": "integer",
+                                        "description": "Bytes of those deliveries."
+                                    },
+                                    "sampled-published-messages": {
+                                        "type": "integer",
+                                        "description": "Sampled messages (only present when the sample ratio is above 1)."
+                                    },
+                                    "sampled-delivered-messages": {
+                                        "type": "integer",
+                                        "description": "Deliveries of the sampled messages (only present when the sample ratio is above 1)."
+                                    },
+                                    "sampled-delivered-bytes": {
+                                        "type": "integer",
+                                        "description": "Bytes of the deliveries of the sampled messages (only present when the sample ratio is above 1)."
+                                    },
+                                    "by-published-messages": {
+                                        "description": "The channels with the largest number of published messages, the largest first (only present when the metric was selected). Each row is a channel name, its total, and the number of clients subscribed to the channel now.",
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "minItems": 3,
+                                            "maxItems": 3,
+                                            "items": [
+                                                {
+                                                    "type": "string",
+                                                    "description": "Channel name."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "The channel's total."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "Current number of subscribers."
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "by-delivered-messages": {
+                                        "description": "The channels with the largest number of deliveries, the largest first (only present when the metric was selected). Each row is a channel name, its total, and the number of clients subscribed to the channel now.",
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "minItems": 3,
+                                            "maxItems": 3,
+                                            "items": [
+                                                {
+                                                    "type": "string",
+                                                    "description": "Channel name."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "The channel's total."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "Current number of subscribers."
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "by-delivered-bytes": {
+                                        "description": "The channels with the largest number of delivered bytes, the largest first (only present when the metric was selected). Each row is a channel name, its total, and the number of clients subscribed to the channel now.",
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "minItems": 3,
+                                            "maxItems": 3,
+                                            "items": [
+                                                {
+                                                    "type": "string",
+                                                    "description": "Channel name."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "The channel's total."
+                                                },
+                                                {
+                                                    "type": "integer",
+                                                    "description": "Current number of subscribers."
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "arguments": [
+            {
+                "name": "action",
+                "type": "oneof",
+                "arguments": [
+                    {
+                        "name": "start",
+                        "token": "START",
+                        "type": "block",
+                        "arguments": [
+                            {
+                                "token": "METRICS",
+                                "name": "metrics",
+                                "type": "block",
+                                "arguments": [
+                                    {
+                                        "name": "count",
+                                        "type": "integer"
+                                    },
+                                    {
+                                        "token": "PUBLISHED-MESSAGES",
+                                        "name": "published-messages",
+                                        "type": "pure-token",
+                                        "optional": true
+                                    },
+                                    {
+                                        "token": "DELIVERED-MESSAGES",
+                                        "name": "delivered-messages",
+                                        "type": "pure-token",
+                                        "optional": true
+                                    },
+                                    {
+                                        "token": "DELIVERED-BYTES",
+                                        "name": "delivered-bytes",
+                                        "type": "pure-token",
+                                        "optional": true
+                                    }
+                                ]
+                            },
+                            {
+                                "token": "COUNT",
+                                "name": "k",
+                                "type": "integer",
+                                "optional": true
+                            },
+                            {
+                                "token": "DURATION",
+                                "name": "seconds",
+                                "type": "integer",
+                                "optional": true
+                            },
+                            {
+                                "token": "SAMPLE",
+                                "name": "ratio",
+                                "type": "integer",
+                                "optional": true
+                            }
+                        ]
+                    },
+                    {
+                        "name": "stop",
+                        "token": "STOP",
+                        "type": "pure-token"
+                    },
+                    {
+                        "name": "get",
+                        "token": "GET",
+                        "type": "pure-token"
+                    },
+                    {
+                        "name": "reset",
+                        "token": "RESET",
+                        "type": "pure-token"
+                    }
+                ]
+            }
+        ]
+    }
+}

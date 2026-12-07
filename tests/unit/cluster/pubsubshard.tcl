@@ -189,6 +189,38 @@ test "Pub/Sub counters: a sharded message in its shard and in the other shards" 
     $syncclient close
 }
 
+test "PUBSUB HOTCHANNELS: a replica lists the channel of a sharded message that it drops" {
+    set publishclient [redis_client_by_addr $publishnode(host) $publishnode(port)]
+    set masterid [$publishclient cluster myid]
+    set shardid [$publishclient cluster myshardid]
+    for {set j 0} {$j < 6} {incr j} {
+        if {[R $j cluster myshardid] eq $shardid && [R $j cluster myid] ne $masterid} {
+            set replica $j
+        }
+    }
+
+    # The replica has no shard subscriber, so it drops the message that its
+    # master sends over the cluster bus.
+    wait_for_condition 50 100 {
+        [s -$replica pubsubshard_channels] == 0
+    } else {
+        fail "The replica still has a shard subscriber"
+    }
+    R $replica pubsub hotchannels start metrics 3 published-messages delivered-messages delivered-bytes
+    $publishclient spublish channel.0 hello
+    wait_for_condition 50 100 {
+        [hotchannels_list published-messages shard-channels [list R $replica]] eq {{channel.0 1 0}}
+    } else {
+        fail "The replica listed: [hotchannels_list published-messages shard-channels [list R $replica]]"
+    }
+    assert_equal {} [hotchannels_list delivered-messages shard-channels [list R $replica]]
+    assert_equal {} [hotchannels_list delivered-bytes shard-channels [list R $replica]]
+    assert_equal OK [R $replica pubsub hotchannels stop]
+    assert_equal OK [R $replica pubsub hotchannels reset]
+
+    $publishclient close
+}
+
 $cluster close
 
 } ;# start_cluster

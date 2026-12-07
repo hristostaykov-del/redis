@@ -15,6 +15,7 @@
 #include "server.h"
 #include "cluster.h"
 #include "cluster_slot_stats.h"
+#include "chk.h"
 
 /* Structure to hold the pubsub related metadata. Currently used
  * for pubsub and pubsubshard feature. */
@@ -712,6 +713,126 @@ int pubsubUnsubscribeAllPatterns(client *c, int notify) {
     return count;
 }
 
+/*-----------------------------------------------------------------------------
+ * Hot channels: the tracking session of PUBSUB HOTCHANNELS
+ *----------------------------------------------------------------------------*/
+
+/* The metrics that a session can rank the channels by. */
+enum {
+    HOTCHANNELS_PUBLISHED_MESSAGES,
+    HOTCHANNELS_DELIVERED_MESSAGES,
+    HOTCHANNELS_DELIVERED_BYTES,
+    HOTCHANNELS_METRICS /* The number of metrics */
+};
+
+/* What a session keeps for one kind of channel. Each array has one element
+ * for each metric. */
+typedef struct hotChannelsKind {
+    chkTopK *topk[HOTCHANNELS_METRICS];     /* The list, NULL if not selected */
+    long long total[HOTCHANNELS_METRICS];   /* Over all the messages */
+    long long sampled[HOTCHANNELS_METRICS]; /* Over the sampled messages */
+} hotChannelsKind;
+
+struct pubsubHotChannels {
+    int active;              /* 1 while the session tracks messages */
+    int count;               /* Rows of each list in the reply of GET */
+    int sample_ratio;        /* One message in 'sample_ratio' is sampled */
+    mstime_t start;          /* Unix time in milliseconds */
+    mstime_t duration;       /* In milliseconds. While active: the time after
+                              * which the session stops, 0 for no limit. After
+                              * the stop: for how long the session ran. */
+    hotChannelsKind kind[2]; /* Regular channels, then sharded channels */
+};
+
+/* Start a session. 'metrics' has the bit of each selected metric set. */
+static pubsubHotChannels *hotChannelsCreate(int metrics, int count, int sample_ratio, mstime_t duration) {
+    pubsubHotChannels *hot = zcalloc(sizeof(*hot));
+    for (int sharded = 0; sharded < 2; sharded++) {
+        for (int j = 0; j < HOTCHANNELS_METRICS; j++) {
+            if (!(metrics & (1 << j))) continue;
+            /* The sizes are those of HOTKEYS. For a better accuracy a list
+             * keeps ten times the names that GET returns. */
+            hot->kind[sharded].topk[j] = chkTopKCreate(count * 10,
+                nearestNextPowerOf2((unsigned)count * 100), 1.08);
+        }
+    }
+    hot->active = 1;
+    hot->count = count;
+    hot->sample_ratio = sample_ratio;
+    hot->start = server.mstime;
+    hot->duration = duration;
+    return hot;
+}
+
+static void hotChannelsRelease(pubsubHotChannels *hot) {
+    if (!hot) return;
+    for (int sharded = 0; sharded < 2; sharded++) {
+        for (int j = 0; j < HOTCHANNELS_METRICS; j++) {
+            if (hot->kind[sharded].topk[j]) chkTopKRelease(hot->kind[sharded].topk[j]);
+        }
+    }
+    zfree(hot);
+}
+
+/* End the tracking. The result stays available to GET. */
+static void hotChannelsStop(pubsubHotChannels *hot) {
+    hot->active = 0;
+    hot->duration = server.mstime - hot->start;
+}
+
+/* Stop the session when its duration has passed. serverCron() calls it. */
+void pubsubHotChannelsCron(void) {
+    pubsubHotChannels *hot = server.pubsub_hotchannels;
+    if (!hot || !hot->active || hot->duration == 0) return;
+    if (server.mstime - hot->start >= hot->duration) hotChannelsStop(hot);
+}
+
+/* Return the memory that the session uses. */
+size_t pubsubHotChannelsMemoryUsage(void) {
+    pubsubHotChannels *hot = server.pubsub_hotchannels;
+    if (!hot) return 0;
+    size_t size = sizeof(*hot);
+    for (int sharded = 0; sharded < 2; sharded++) {
+        for (int j = 0; j < HOTCHANNELS_METRICS; j++) {
+            size += chkTopKGetMemoryUsage(hot->kind[sharded].topk[j]);
+        }
+    }
+    return size;
+}
+
+/* Track one message in a running session. 'deliveries' and 'bytes' are what
+ * was queued for its subscribers. */
+static void hotChannelsTrack(pubsubHotChannels *hot, int sharded, char *channel, size_t len,
+                             long long deliveries, long long bytes)
+{
+    hotChannelsKind *kind = &hot->kind[sharded ? 1 : 0];
+    long long weight[HOTCHANNELS_METRICS] = {
+        [HOTCHANNELS_PUBLISHED_MESSAGES] = 1,
+        [HOTCHANNELS_DELIVERED_MESSAGES] = deliveries,
+        [HOTCHANNELS_DELIVERED_BYTES] = bytes,
+    };
+    int sampled = hot->sample_ratio == 1 ||
+                  (double)rand() / RAND_MAX < 1.0 / hot->sample_ratio;
+
+    for (int j = 0; j < HOTCHANNELS_METRICS; j++) {
+        kind->total[j] += weight[j];
+        if (!sampled) continue;
+        kind->sampled[j] += weight[j];
+        if (!kind->topk[j]) continue;
+        /* An update with a weight of zero changes nothing. So a message with
+         * no delivery adds only to the list of the published messages. */
+        sds expelled = chkTopKUpdate(kind->topk[j], channel, len, weight[j]);
+        if (expelled) sdsfree(expelled);
+    }
+}
+
+/* Track a message that the cluster bus drops because this node has no
+ * subscriber. It has no delivery. */
+void pubsubHotChannelsTrackDropped(int sharded, char *channel, size_t len) {
+    pubsubHotChannels *hot = server.pubsub_hotchannels;
+    if (hot && hot->active) hotChannelsTrack(hot, sharded, channel, len, 0, 0);
+}
+
 /* Count a published message with a payload of 'len' bytes. The cluster bus
  * calls it for a message that it drops because this node has no subscriber. */
 void pubsubCountPublished(int sharded, size_t len) {
@@ -812,8 +933,36 @@ int pubsubPublishMessageInternal(robj *channel, robj *message, pubsubtype type, 
     return receivers;
 }
 
+/* Return the deliveries so far of the regular or of the sharded messages. */
+static pubsubTotal pubsubDeliveredTotal(int sharded) {
+    pubsubStats *stats = &server.stat_pubsub;
+    if (sharded) return stats->shard_delivered;
+    pubsubTotal total = stats->delivered;
+    total.messages += stats->pattern_delivered.messages;
+    total.bytes += stats->pattern_delivered.bytes;
+    return total;
+}
+
+/* Publish a message that a running session tracks. The deliveries of the
+ * message are the growth of the server's totals across the publish. The
+ * function is not inlined, so that with no session a publish pays only for
+ * the check in pubsubPublishMessage(). */
+__attribute__((noinline))
+static int hotChannelsPublish(pubsubHotChannels *hot, robj *channel, robj *message, int sharded) {
+    pubsubTotal before = pubsubDeliveredTotal(sharded);
+    int receivers = pubsubPublishMessageInternal(channel, message, sharded? pubSubShardType : pubSubType, 0);
+    pubsubTotal after = pubsubDeliveredTotal(sharded);
+    channel = getDecodedObject(channel);
+    hotChannelsTrack(hot, sharded, channel->ptr, sdslen(channel->ptr),
+                     after.messages - before.messages, after.bytes - before.bytes);
+    decrRefCount(channel);
+    return receivers;
+}
+
 /* Publish a message to all the subscribers. */
 int pubsubPublishMessage(robj *channel, robj *message, int sharded) {
+    pubsubHotChannels *hot = server.pubsub_hotchannels;
+    if (unlikely(hot && hot->active)) return hotChannelsPublish(hot, channel, message, sharded);
     return pubsubPublishMessageInternal(channel, message, sharded? pubSubShardType : pubSubType, 0);
 }
 
@@ -917,12 +1066,210 @@ void publishCommand(client *c) {
     addReplyLongLong(c,receivers);
 }
 
+/* The name of each metric in the METRICS option, and its fields in the reply
+ * of GET. */
+static const struct {
+    const char *option, *total, *sampled, *list;
+} hotchannels_metrics[HOTCHANNELS_METRICS] = {
+    [HOTCHANNELS_PUBLISHED_MESSAGES] = {"PUBLISHED-MESSAGES", "published-messages",
+        "sampled-published-messages", "by-published-messages"},
+    [HOTCHANNELS_DELIVERED_MESSAGES] = {"DELIVERED-MESSAGES", "delivered-messages",
+        "sampled-delivered-messages", "by-delivered-messages"},
+    [HOTCHANNELS_DELIVERED_BYTES] = {"DELIVERED-BYTES", "delivered-bytes",
+        "sampled-delivered-bytes", "by-delivered-bytes"},
+};
+
+/* Reply with one list. A row is the channel name, its total and the number of
+ * clients that are subscribed to the channel now. */
+static void addReplyHotChannelsList(client *c, chkTopK *topk, int count, int sharded) {
+    chkHeapBucket *list = chkTopKList(topk);
+    int rows = 0;
+    while (rows < count && list[rows].count != 0) rows++;
+
+    addReplyArrayLen(c, rows);
+    for (int i = 0; i < rows; i++) {
+        sds name = list[i].item;
+        robj *channel = createStringObject(name, sdslen(name));
+        dict *clients = sharded ?
+            kvstoreDictFetchValue(server.pubsubshard_channels, calculateKeySlot(name), channel) :
+            kvstoreDictFetchValue(server.pubsub_channels, 0, channel);
+        addReplyArrayLen(c, 3);
+        addReplyBulk(c, channel);
+        addReplyLongLong(c, list[i].count);
+        addReplyLongLong(c, clients ? dictSize(clients) : 0);
+        decrRefCount(channel);
+    }
+    zfree(list);
+}
+
+/* Reply with the totals and the lists of one kind of channel. */
+static void addReplyHotChannelsKind(client *c, pubsubHotChannels *hot, int sharded) {
+    hotChannelsKind *kind = &hot->kind[sharded];
+    int sampling = hot->sample_ratio > 1;
+    int fields = HOTCHANNELS_METRICS * (sampling ? 2 : 1);
+    for (int j = 0; j < HOTCHANNELS_METRICS; j++) fields += kind->topk[j] != NULL;
+
+    addReplyMapLen(c, fields);
+    for (int j = 0; j < HOTCHANNELS_METRICS; j++) {
+        addReplyBulkCString(c, hotchannels_metrics[j].total);
+        addReplyLongLong(c, kind->total[j]);
+    }
+    for (int j = 0; sampling && j < HOTCHANNELS_METRICS; j++) {
+        addReplyBulkCString(c, hotchannels_metrics[j].sampled);
+        addReplyLongLong(c, kind->sampled[j]);
+    }
+    for (int j = 0; j < HOTCHANNELS_METRICS; j++) {
+        if (!kind->topk[j]) continue;
+        addReplyBulkCString(c, hotchannels_metrics[j].list);
+        addReplyHotChannelsList(c, kind->topk[j], hot->count, sharded);
+    }
+}
+
+/* PUBSUB HOTCHANNELS GET. As for HOTKEYS GET, the reply is an array with one
+ * map, so that the replies of several nodes can be put together. */
+static void addReplyHotChannels(client *c, pubsubHotChannels *hot) {
+    addReplyArrayLen(c, 1);
+    addReplyMapLen(c, 6);
+    addReplyBulkCString(c, "tracking-active");
+    addReplyLongLong(c, hot->active);
+    addReplyBulkCString(c, "sample-ratio");
+    addReplyLongLong(c, hot->sample_ratio);
+    addReplyBulkCString(c, "collection-start-time-unix-ms");
+    addReplyLongLong(c, hot->start);
+    addReplyBulkCString(c, "collection-duration-ms");
+    addReplyLongLong(c, hot->active ? server.mstime - hot->start : hot->duration);
+    addReplyBulkCString(c, "channels");
+    addReplyHotChannelsKind(c, hot, 0);
+    addReplyBulkCString(c, "shard-channels");
+    addReplyHotChannelsKind(c, hot, 1);
+}
+
+/* PUBSUB HOTCHANNELS START. Its options start at c->argv[3]. */
+static void hotChannelsStartCommand(client *c) {
+    if (server.pubsub_hotchannels && server.pubsub_hotchannels->active) {
+        addReplyError(c, "hot channel tracking session already in progress");
+        return;
+    }
+
+    /* METRICS is required and has to be the first option. */
+    if (c->argc < 5 || strcasecmp(c->argv[3]->ptr, "metrics")) {
+        addReplyError(c, "METRICS parameter is required");
+        return;
+    }
+    long nmetrics;
+    char err[64];
+    snprintf(err, sizeof(err), "METRICS count must be between 1 and %d", HOTCHANNELS_METRICS);
+    if (getRangeLongFromObjectOrReply(c, c->argv[4], 1, HOTCHANNELS_METRICS, &nmetrics, err) != C_OK)
+        return;
+    if (c->argc < 5 + nmetrics) {
+        addReplyError(c, "METRICS count does not match number of metric types provided");
+        return;
+    }
+
+    int metrics = 0;
+    int j = 5;
+    for (; j < 5 + nmetrics; j++) {
+        int m = 0;
+        while (m < HOTCHANNELS_METRICS && strcasecmp(c->argv[j]->ptr, hotchannels_metrics[m].option)) m++;
+        if (m == HOTCHANNELS_METRICS) {
+            addReplyError(c, "METRICS must be PUBLISHED-MESSAGES, DELIVERED-MESSAGES or DELIVERED-BYTES");
+            return;
+        }
+        if (metrics & (1 << m)) {
+            addReplyErrorFormat(c, "METRICS %s defined more than once", hotchannels_metrics[m].option);
+            return;
+        }
+        metrics |= 1 << m;
+    }
+
+    long count = 10;   /* Rows of each list */
+    long duration = 0; /* In seconds, 0 for no automatic stop */
+    long ratio = 1;    /* Track every message */
+    for (; j < c->argc; j += 2) {
+        char *option = c->argv[j]->ptr;
+        if (j + 1 == c->argc) {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+        robj *value = c->argv[j+1];
+        if (!strcasecmp(option, "count")) {
+            if (getRangeLongFromObjectOrReply(c, value, 1, 64, &count,
+                    "COUNT must be between 1 and 64") != C_OK) return;
+        } else if (!strcasecmp(option, "duration")) {
+            if (getRangeLongFromObjectOrReply(c, value, 0, 1000000, &duration,
+                    "DURATION must be between 0 and 1000000") != C_OK) return;
+        } else if (!strcasecmp(option, "sample")) {
+            if (getRangeLongFromObjectOrReply(c, value, 1, INT_MAX, &ratio,
+                    "SAMPLE ratio must be positive") != C_OK) return;
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return;
+        }
+    }
+
+    /* A session that has stopped is replaced. */
+    hotChannelsRelease(server.pubsub_hotchannels);
+    server.pubsub_hotchannels = hotChannelsCreate(metrics, count, ratio, (mstime_t)duration * 1000);
+    addReply(c, shared.ok);
+}
+
+/* PUBSUB HOTCHANNELS START METRICS count [PUBLISHED-MESSAGES]
+ *     [DELIVERED-MESSAGES] [DELIVERED-BYTES] [COUNT k] [DURATION seconds]
+ *     [SAMPLE ratio]
+ * PUBSUB HOTCHANNELS STOP
+ * PUBSUB HOTCHANNELS GET
+ * PUBSUB HOTCHANNELS RESET
+ *
+ * The options and the rules of a session are those of HOTKEYS. */
+static void pubsubHotChannelsCommand(client *c) {
+    pubsubHotChannels *hot = server.pubsub_hotchannels;
+    char *action = c->argv[2]->ptr;
+
+    if (!strcasecmp(action, "start")) {
+        hotChannelsStartCommand(c);
+    } else if (c->argc != 3) {
+        addReplyErrorObject(c, shared.syntaxerr);
+    } else if (!strcasecmp(action, "stop")) {
+        if (!hot || !hot->active) {
+            addReplyNull(c);
+            return;
+        }
+        hotChannelsStop(hot);
+        addReply(c, shared.ok);
+    } else if (!strcasecmp(action, "get")) {
+        if (!hot) {
+            addReplyNull(c);
+            return;
+        }
+        addReplyHotChannels(c, hot);
+    } else if (!strcasecmp(action, "reset")) {
+        if (hot && hot->active) {
+            addReplyError(c, "hot channel tracking session in progress, stop tracking first");
+            return;
+        }
+        hotChannelsRelease(hot);
+        server.pubsub_hotchannels = NULL;
+        addReply(c, shared.ok);
+    } else {
+        addReplyErrorObject(c, shared.syntaxerr);
+    }
+}
+
 /* PUBSUB command for Pub/Sub introspection. */
 void pubsubCommand(client *c) {
     if (c->argc == 2 && !strcasecmp(c->argv[1]->ptr,"help")) {
         const char *help[] = {
 "CHANNELS [<pattern>]",
 "    Return the currently active channels matching a <pattern> (default: '*').",
+"HOTCHANNELS START METRICS <count> [PUBLISHED-MESSAGES] [DELIVERED-MESSAGES]",
+"            [DELIVERED-BYTES] [COUNT <k>] [DURATION <seconds>] [SAMPLE <ratio>]",
+"    Start tracking the channels with the most traffic, by the given metrics.",
+"HOTCHANNELS STOP",
+"    Stop the tracking. The result stays available to GET.",
+"HOTCHANNELS GET",
+"    Return the result of the tracking.",
+"HOTCHANNELS RESET",
+"    Free the result of a stopped tracking.",
 "NUMPAT",
 "    Return number of subscriptions to patterns.",
 "NUMSUB [<channel> ...]",
@@ -952,6 +1299,8 @@ NULL
             addReplyBulk(c,c->argv[j]);
             addReplyLongLong(c, d ? dictSize(d) : 0);
         }
+    } else if (!strcasecmp(c->argv[1]->ptr,"hotchannels") && c->argc >= 3) {
+        pubsubHotChannelsCommand(c);
     } else if (!strcasecmp(c->argv[1]->ptr,"numpat") && c->argc == 2) {
         /* PUBSUB NUMPAT */
         addReplyLongLong(c,dictSize(server.pubsub_patterns));

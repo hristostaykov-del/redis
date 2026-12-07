@@ -6124,6 +6124,56 @@ struct COMMAND_ARG PUBSUB_CHANNELS_Args[] = {
 #define PUBSUB_HELP_Keyspecs NULL
 #endif
 
+/********** PUBSUB HOTCHANNELS ********************/
+
+#ifndef SKIP_CMD_HISTORY_TABLE
+/* PUBSUB HOTCHANNELS history */
+#define PUBSUB_HOTCHANNELS_History NULL
+#endif
+
+#ifndef SKIP_CMD_TIPS_TABLE
+/* PUBSUB HOTCHANNELS tips */
+const char *PUBSUB_HOTCHANNELS_Tips[] = {
+"nondeterministic_output",
+"request_policy:special",
+"response_policy:special",
+};
+#endif
+
+#ifndef SKIP_CMD_KEY_SPECS_TABLE
+/* PUBSUB HOTCHANNELS key specs */
+#define PUBSUB_HOTCHANNELS_Keyspecs NULL
+#endif
+
+/* PUBSUB HOTCHANNELS action start metrics argument table */
+struct COMMAND_ARG PUBSUB_HOTCHANNELS_action_start_metrics_Subargs[] = {
+{MAKE_ARG("count",ARG_TYPE_INTEGER,-1,NULL,NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("published-messages",ARG_TYPE_PURE_TOKEN,-1,"PUBLISHED-MESSAGES",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("delivered-messages",ARG_TYPE_PURE_TOKEN,-1,"DELIVERED-MESSAGES",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("delivered-bytes",ARG_TYPE_PURE_TOKEN,-1,"DELIVERED-BYTES",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+};
+
+/* PUBSUB HOTCHANNELS action start argument table */
+struct COMMAND_ARG PUBSUB_HOTCHANNELS_action_start_Subargs[] = {
+{MAKE_ARG("metrics",ARG_TYPE_BLOCK,-1,"METRICS",NULL,NULL,CMD_ARG_NONE,4,NULL),.subargs=PUBSUB_HOTCHANNELS_action_start_metrics_Subargs},
+{MAKE_ARG("k",ARG_TYPE_INTEGER,-1,"COUNT",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("seconds",ARG_TYPE_INTEGER,-1,"DURATION",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+{MAKE_ARG("ratio",ARG_TYPE_INTEGER,-1,"SAMPLE",NULL,NULL,CMD_ARG_OPTIONAL,0,NULL)},
+};
+
+/* PUBSUB HOTCHANNELS action argument table */
+struct COMMAND_ARG PUBSUB_HOTCHANNELS_action_Subargs[] = {
+{MAKE_ARG("start",ARG_TYPE_BLOCK,-1,"START",NULL,NULL,CMD_ARG_NONE,4,NULL),.subargs=PUBSUB_HOTCHANNELS_action_start_Subargs},
+{MAKE_ARG("stop",ARG_TYPE_PURE_TOKEN,-1,"STOP",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("get",ARG_TYPE_PURE_TOKEN,-1,"GET",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+{MAKE_ARG("reset",ARG_TYPE_PURE_TOKEN,-1,"RESET",NULL,NULL,CMD_ARG_NONE,0,NULL)},
+};
+
+/* PUBSUB HOTCHANNELS argument table */
+struct COMMAND_ARG PUBSUB_HOTCHANNELS_Args[] = {
+{MAKE_ARG("action",ARG_TYPE_ONEOF,-1,NULL,NULL,NULL,CMD_ARG_NONE,4,NULL),.subargs=PUBSUB_HOTCHANNELS_action_Subargs},
+};
+
 /********** PUBSUB NUMPAT ********************/
 
 #ifndef SKIP_CMD_HISTORY_TABLE
@@ -6211,6 +6261,7 @@ struct COMMAND_ARG PUBSUB_SHARDNUMSUB_Args[] = {
 struct COMMAND_STRUCT PUBSUB_Subcommands[] = {
 {MAKE_CMD("channels","Returns the active channels.","O(N) where N is the number of active channels, and assuming constant time pattern matching (relatively short channels and patterns)","2.8.0",CMD_DOC_NONE,NULL,NULL,"pubsub",COMMAND_GROUP_PUBSUB,PUBSUB_CHANNELS_History,0,PUBSUB_CHANNELS_Tips,0,pubsubCommand,-2,CMD_PUBSUB|CMD_LOADING|CMD_STALE,0,PUBSUB_CHANNELS_Keyspecs,0,NULL,1),.args=PUBSUB_CHANNELS_Args},
 {MAKE_CMD("help","Returns helpful text about the different subcommands.","O(1)","6.2.0",CMD_DOC_NONE,NULL,NULL,"pubsub",COMMAND_GROUP_PUBSUB,PUBSUB_HELP_History,0,PUBSUB_HELP_Tips,0,pubsubCommand,2,CMD_LOADING|CMD_STALE,0,PUBSUB_HELP_Keyspecs,0,NULL,0)},
+{MAKE_CMD("hotchannels","Tracks the channels with the most traffic.","O(1) for START, STOP and RESET. O(K) for GET, where K is the number of channels returned.","8.14.0",CMD_DOC_NONE,NULL,NULL,"pubsub",COMMAND_GROUP_PUBSUB,PUBSUB_HOTCHANNELS_History,0,PUBSUB_HOTCHANNELS_Tips,3,pubsubCommand,-3,CMD_ADMIN|CMD_NOSCRIPT,0,PUBSUB_HOTCHANNELS_Keyspecs,0,NULL,1),.args=PUBSUB_HOTCHANNELS_Args},
 {MAKE_CMD("numpat","Returns a count of unique pattern subscriptions.","O(1)","2.8.0",CMD_DOC_NONE,NULL,NULL,"pubsub",COMMAND_GROUP_PUBSUB,PUBSUB_NUMPAT_History,0,PUBSUB_NUMPAT_Tips,0,pubsubCommand,2,CMD_PUBSUB|CMD_LOADING|CMD_STALE,0,PUBSUB_NUMPAT_Keyspecs,0,NULL,0)},
 {MAKE_CMD("numsub","Returns a count of subscribers to channels.","O(N) for the NUMSUB subcommand, where N is the number of requested channels","2.8.0",CMD_DOC_NONE,NULL,NULL,"pubsub",COMMAND_GROUP_PUBSUB,PUBSUB_NUMSUB_History,0,PUBSUB_NUMSUB_Tips,0,pubsubCommand,-2,CMD_PUBSUB|CMD_LOADING|CMD_STALE,0,PUBSUB_NUMSUB_Keyspecs,0,NULL,1),.args=PUBSUB_NUMSUB_Args},
 {MAKE_CMD("shardchannels","Returns the active shard channels.","O(N) where N is the number of active shard channels, and assuming constant time pattern matching (relatively short shard channels).","7.0.0",CMD_DOC_NONE,NULL,NULL,"pubsub",COMMAND_GROUP_PUBSUB,PUBSUB_SHARDCHANNELS_History,0,PUBSUB_SHARDCHANNELS_Tips,0,pubsubCommand,-2,CMD_PUBSUB|CMD_LOADING|CMD_STALE,0,PUBSUB_SHARDCHANNELS_Keyspecs,0,NULL,1),.args=PUBSUB_SHARDCHANNELS_Args},
