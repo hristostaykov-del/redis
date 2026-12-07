@@ -2154,6 +2154,7 @@ typedef enum childInfoType {
 } childInfoType;
 
 typedef struct hotkeyStats hotkeyStats;
+typedef struct pubsubHotChannels pubsubHotChannels;
 
 /* A running total of Pub/Sub messages and of their bytes. */
 typedef struct pubsubTotal {
@@ -2420,6 +2421,9 @@ struct redisServer {
 
     /* Hotkey tracking */
     hotkeyStats *hotkeys;
+
+    /* Hot channel tracking */
+    pubsubHotChannels *pubsub_hotchannels; /* PUBSUB HOTCHANNELS session, or NULL */
 
     /* Configuration */
     int verbosity;                  /* Loglevel in redis.conf */
@@ -4414,6 +4418,9 @@ int pubsubUnsubscribeAllPatterns(client *c, int notify);
 int pubsubPublishMessage(robj *channel, robj *message, int sharded);
 int pubsubPublishKeyspaceNotification(robj *channel, robj *message);
 void pubsubCountPublished(int sharded, size_t len);
+void pubsubHotChannelsTrackDropped(int sharded, char *channel, size_t len);
+void pubsubHotChannelsCron(void);
+size_t pubsubHotChannelsMemoryUsage(void);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
 void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk);
 int serverPubsubSubscriptionCount(void);

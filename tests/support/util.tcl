@@ -1394,6 +1394,17 @@ proc pubsub_traffic_reset {} {
     r config resetstat
 }
 
+# Return the reply of PUBSUB HOTCHANNELS GET as a dict.
+proc hotchannels_get {{client r}} {
+    return [lindex [{*}$client pubsub hotchannels get] 0]
+}
+
+# Return one list of PUBSUB HOTCHANNELS GET. Each row is a channel name, its
+# total and its subscriber count. 'kind' is channels or shard-channels.
+proc hotchannels_list {metric {kind channels} {client r}} {
+    return [dict get [hotchannels_get $client] $kind by-$metric]
+}
+
 proc debug_digest_value {key} {
     if {[lsearch $::denytags "needs:debug"] >= 0 || $::ignoredigest} {
         return "dummy-digest-value"
