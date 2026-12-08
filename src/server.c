@@ -3213,6 +3213,7 @@ void initServer(void) {
         &kvstoreBaseType, &objToDictDictType,
         slot_count_bits, KVSTORE_ALLOCATE_DICTS_ON_DEMAND | KVSTORE_FREE_EMPTY_DICTS);
     server.pubsub_clients = 0;
+    pubsubHotChannelsStartForPerfRun(); /* TEMPORARY, never to be merged */
     server.watching_clients = 0;
     server.cronloops = 0;
     server.in_exec = 0;

@@ -4420,6 +4420,7 @@ int pubsubPublishKeyspaceNotification(robj *channel, robj *message);
 void pubsubCountPublished(int sharded, size_t len);
 void pubsubHotChannelsTrackDropped(int sharded, char *channel, size_t len);
 void pubsubHotChannelsCron(void);
+void pubsubHotChannelsStartForPerfRun(void); /* TEMPORARY, never to be merged */
 size_t pubsubHotChannelsMemoryUsage(void);
 int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int sharded);
 void addReplyPubsubMessage(client *c, robj *channel, robj *msg, robj *message_bulk);

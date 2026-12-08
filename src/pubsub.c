@@ -764,6 +764,15 @@ static pubsubHotChannels *hotChannelsCreate(int metrics, int count, int sample_r
     return hot;
 }
 
+/* TEMPORARY, for the performance run only, never to be merged: start a
+ * session when the server starts, so that every publish takes the tracked
+ * path. The session is the one of "PUBSUB HOTCHANNELS START METRICS 3
+ * PUBLISHED-MESSAGES DELIVERED-MESSAGES DELIVERED-BYTES": the three metrics,
+ * COUNT 10, every message tracked, no DURATION. */
+void pubsubHotChannelsStartForPerfRun(void) {
+    server.pubsub_hotchannels = hotChannelsCreate((1 << HOTCHANNELS_METRICS) - 1, 10, 1, 0);
+}
+
 static void hotChannelsRelease(pubsubHotChannels *hot) {
     if (!hot) return;
     for (int sharded = 0; sharded < 2; sharded++) {
