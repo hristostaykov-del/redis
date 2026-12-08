@@ -337,33 +337,60 @@ static void streamStatsReenterStructural(redisDb *db, stream *s, streamCG *cg) {
  * from a heap that is gone, so streamLagIsMember() believes the bit only if
  * the slot holds the group.
  *
- * The lag here does not account for tombstones between the group's position
- * and the end of the stream, so it is an upper bound of the undelivered
- * count, capped at the stream length. XINFO GROUPS' estimate is not used:
- * a sample taken on change would drift with the stream.
+ * The subtraction also counts entries that were deleted by ID. One that the
+ * group had read changes nothing, since both counters hold it. One that the
+ * group has not read is counted as lag, though the group will never read it.
+ * XDEL, XACKDEL and XDELEX record the largest ID they deleted in
+ * max_deleted_entry_id. With it and first_id, the group's last ID tells
+ * whether the lag counts such an entry:
+ *
+ * - Last ID below first_id: the whole stream is ahead of the group. The cap
+ *   at the length gives the lag exactly.
+ * - Last ID at or past max_deleted_entry_id: nothing that these commands
+ *   deleted is ahead of the group. The subtraction counts none of it.
+ * - Otherwise first_id <= last ID < max_deleted_entry_id: a deleted entry is
+ *   ahead of the group, and the first entry is not. The subtraction counts
+ *   the deleted entry and the cap does not hide it, so the lag is at least
+ *   one too high.
+ *
+ * A stream has no sample while it has entries and its laggiest member is in
+ * the third case: see streamLagHoleAhead(). The member leaves that case, for
+ * example, on a read past max_deleted_entry_id or on a trim that passes the
+ * group. XINFO GROUPS' estimate is not used: a sample taken on change would
+ * drift with the stream.
  *
  * WHICH HOOK TO CALL
  *
- * The sample is computed from four inputs: the heap's root, entries_added,
- * length and the number of groups. Above stream_lag_max_members groups there
- * is no sample. The max-lag row is updated by moving the stream's sample
- * from its old bin to its new one, so a path that changes an input must know
- * the sample from before the change.
+ * The sample has two kinds of input. From the group at the heap's root: its
+ * entries_read, which is the heap's key, and its last ID. From the stream:
+ * entries_added, length, first_id, max_deleted_entry_id and the number of
+ * groups. Only the check for a hole reads first_id, max_deleted_entry_id and
+ * the last ID. The number of groups is an input because above
+ * stream_lag_max_members groups there is no sample. The max-lag row is
+ * updated by moving the stream's sample from its old bin to its new one, so
+ * a path that changes an input must know the sample from before the change.
  *
  * - A command that creates or modifies the group it names calls
  *   streamLagGroupTouched() when it is done with the group, normally through
- *   streamStatsReenterStructural(). This keeps the sample's first input, the
- *   heap, in step with the group: the call enrols the group if it is not a
- *   member, else re-sorts it in the heap by its entries_read. When the
- *   command changes none of the other three inputs, this call is all the
- *   max-lag row needs. It takes no captured sample: it computes the old one
- *   itself, before it changes the heap.
- * - A path that changes the stream's entries_added, length or number of
- *   groups calls streamLagCaptureSample() before the change and
- *   streamLagChanged() after it. These inputs are read from the stream, so
- *   the old sample cannot be computed once they have changed. An append of
- *   one entry captures with streamLagBeforeAppend() instead, the XADD fast
- *   path, and passes the result to streamLagChanged() in the same way.
+ *   streamStatsReenterStructural(). This keeps the heap in step with the
+ *   group: the call enrols the group if it is not a member, else re-sorts it
+ *   in the heap by its entries_read. When the command changes no input that
+ *   comes from the stream, this call is all the max-lag row needs. It takes
+ *   no captured sample. It computes the old sample itself before it touches
+ *   the heap, because the heap still has the positions from before the
+ *   command. The last ID of the group at the root is not in the heap, and
+ *   the command may have moved it already. So the old sample is computed
+ *   without the check for a hole. If that group had a hole, the row holds no
+ *   sample of the stream and the old value is ignored. If it had none, the
+ *   value without the check is the old sample.
+ * - A path that changes the stream's entries_added, length, first_id,
+ *   max_deleted_entry_id or number of groups calls streamLagCaptureSample()
+ *   before the change and streamLagChanged() after it. These inputs are read
+ *   from the stream, so the old sample cannot be computed once they have
+ *   changed. A delete by ID sets first_id before it calls streamLagChanged().
+ *   An append of one entry captures with streamLagBeforeAppend() instead, the
+ *   XADD fast path, and passes the result to streamLagChanged() in the same
+ *   way.
  * - A command that does both keeps the two apart. XACKDEL acknowledges
  *   entries in a group and deletes them from the stream. XGROUP CREATE raises
  *   the number of groups and has a new group to enrol. In both the order is:
@@ -483,18 +510,44 @@ static inline int streamLagIsMember(streamLagState *ls, streamDistribStamp *st, 
     return 0;
 }
 
-/* The stream's sample: the worst lag among its members, or -1 when there is
- * none (no groups, no member, every member's position unknown, or more
- * groups than stream_lag_max_members). Reads only the stream and that limit,
- * so the BIO thread may call it through streamTallyStreamSamples(). */
-static int64_t streamLagSample(stream *s) {
+/* Whether an entry deleted by ID lies among the entries 'cg' has not read
+ * yet, so that its lag by the counters is too high: see "the max-lag row"
+ * above. An empty stream has nothing to read and no hole.
+ *
+ * Members that share the smallest entries_read normally share the last ID
+ * too. A client can set them apart, with ENTRIESREAD or with XSETID. The
+ * check then looks at the one of them that the heap has at its root. */
+static inline int streamLagHoleAhead(stream *s, streamCG *cg) {
+    return s->length &&
+           streamCompareID(&s->first_id, &cg->last_id) <= 0 &&
+           streamCompareID(&cg->last_id, &s->max_deleted_entry_id) < 0;
+}
+
+/* The worst lag among the stream's members by the counters alone, or -1 when
+ * there is none (no groups, no member, every member's position unknown, or
+ * more groups than stream_lag_max_members). 'top', if not NULL, is set to
+ * the member that has it. */
+static int64_t streamLagByCounters(stream *s, streamCG **top) {
     if (!s->cgroups || raxSize(s->cgroups) > stream_lag_max_members) return -1;
     iheap *h = streamLagStateOf(s)->heap;
     uint64_t pos;
-    if (!h || !iheapMin(h, &pos, NULL) || pos == UINT64_MAX) return -1;
+    void *item;
+    if (!h || !iheapMin(h, &pos, &item) || pos == UINT64_MAX) return -1;
+    if (top) *top = item;
     uint64_t lag = s->entries_added > pos ? s->entries_added - pos : 0;
     if (lag > s->length) lag = s->length;
     return (int64_t) lag;
+}
+
+/* The stream's sample: the worst lag among its members, or -1 when there is
+ * none or the member that has it has a hole ahead. Reads only the stream and
+ * stream_lag_max_members, so the BIO thread may call it through
+ * streamTallyStreamSamples(). */
+static int64_t streamLagSample(stream *s) {
+    streamCG *top = NULL;
+    int64_t lag = streamLagByCounters(s, &top);
+    if (lag >= 0 && streamLagHoleAhead(s, top)) return -1;
+    return lag;
 }
 
 /* The entries_added value at which the worst lag next changes bin, assuming
@@ -552,8 +605,8 @@ static inline void streamLagNewGeneration(redisDb *db, stream *s) {
 }
 
 /* Move the stream's sample from 'old' to its current value and refresh the
- * XADD threshold. Every change to the heap, to entries_added or to length
- * ends here, and only while stats are on: the off path never gets this far. */
+ * XADD threshold. Every change to an input of the sample ends here, and
+ * only while stats are on: the off path never gets this far. */
 static void streamLagSampleChanged(redisDb *db, stream *s, int64_t old) {
     debugServerAssert(server.stream_stats);
     streamUpdateStreamStat(db, s, STREAM_DISTRIB_STREAMS_MAX_LAG, old);
@@ -569,7 +622,9 @@ static void streamLagGroupTouched(redisDb *db, stream *s, streamCG *cg) {
     debugServerAssert(server.stream_stats);
     debugServerAssert(s->distrib_epoch == streamStatsEpochOf(db));
     debugServerAssert(st->epoch == streamStatsEpochOf(db));
-    int64_t old = streamLagSample(s);
+    /* The old sample is computed without the check for a hole. For why, see
+     * "WHICH HOOK TO CALL" above. */
+    int64_t old = streamLagByCounters(s, NULL);
     if (streamLagIsMember(ls, st, cg)) {
         iheapUpdate(ls->heap, st->slot, streamLagKey(cg));
     } else if (raxSize(s->cgroups) <= stream_lag_max_members &&
@@ -4842,10 +4897,13 @@ void xsetidCommand(client *c) {
             raxStop(&ri);
         }
     }
+    streamID prev_max_xdel_id = s->max_deleted_entry_id;
     if (!streamIDEqZero(&max_xdel_id))
         s->max_deleted_entry_id = max_xdel_id;
-    /* Of what XSETID sets, only entries_added is an input of the sample. */
-    if (s->entries_added != prev_entries_added)
+    /* Of what XSETID sets, entries_added and max_deleted_entry_id are inputs
+     * of the sample. */
+    if (s->entries_added != prev_entries_added ||
+        streamCompareID(&s->max_deleted_entry_id,&prev_max_xdel_id) != 0)
         streamLagChanged(c->db, s, old_lag);
     if (server.memory_tracking_enabled)
         updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
@@ -5242,13 +5300,8 @@ void xackdelCommand(client *c) {
         addReplyLongLong(c, res);
     }
 
-    if (deleted) streamLagChanged(c->db, s, old_lag);
-    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* acked entries left the PEL */
-    streamStatsReenterStructural(c->db, kv->ptr, group);
-    if (server.memory_tracking_enabled) /* after the hooks: enrolling in the lag heap may allocate */
-        updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
-
-    /* Update the stream's first ID. */
+    /* Update the stream's first ID. The max-lag sample reads it, so this
+     * comes before streamLagChanged(). */
     if (deleted) {
         if (s->length == 0) {
             s->first_id.ms = 0;
@@ -5256,7 +5309,14 @@ void xackdelCommand(client *c) {
         } else if (first_entry) {
             streamGetEdgeID(s,1,1,&s->first_id);
         }
+        streamLagChanged(c->db, s, old_lag);
+    }
+    streamUpdateCGStat(c->db, group, STREAM_DISTRIB_CGROUPS_PEL, old_pel); /* acked entries left the PEL */
+    streamStatsReenterStructural(c->db, kv->ptr, group);
+    if (server.memory_tracking_enabled) /* after the hooks: enrolling in the lag heap may allocate */
+        updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
 
+    if (deleted) {
         updateKeysizesHist(c->db, OBJ_STREAM, (int64_t) s->length + deleted, s->length); /* entries count decreased */
 
         /* Propagate the write. */
@@ -6119,11 +6179,8 @@ void xdelCommand(client *c) {
         };
     }
 
-    if (deleted) streamLagChanged(c->db, s, old_lag);
-    if (server.memory_tracking_enabled)
-        updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
-
-    /* Update the stream's first ID. */
+    /* Update the stream's first ID. The max-lag sample reads it, so this
+     * comes before streamLagChanged(). */
     if (deleted) {
         if (s->length == 0) {
             s->first_id.ms = 0;
@@ -6131,7 +6188,10 @@ void xdelCommand(client *c) {
         } else if (first_entry) {
             streamGetEdgeID(s,1,1,&s->first_id);
         }
+        streamLagChanged(c->db, s, old_lag);
     }
+    if (server.memory_tracking_enabled)
+        updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
 
     /* Propagate the write if needed. */
     if (deleted) {
@@ -6232,19 +6292,22 @@ void xdelexCommand(client *c) {
         addReplyLongLong(c, res);
     }
 
-    if (deleted) streamLagChanged(c->db, s, old_lag);
-    if (server.memory_tracking_enabled)
-        updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
-
-    /* Update the stream's first ID. */
+    /* Update the stream's first ID. The max-lag sample reads it, so this
+     * comes before streamLagChanged(). */
     if (deleted) {
-        updateKeysizesHist(c->db, OBJ_STREAM, (int64_t) s->length + deleted, s->length); /* entries count decreased */
         if (s->length == 0) {
             s->first_id.ms = 0;
             s->first_id.seq = 0;
         } else if (first_entry) {
             streamGetEdgeID(s,1,1,&s->first_id);
         }
+        streamLagChanged(c->db, s, old_lag);
+    }
+    if (server.memory_tracking_enabled)
+        updateSlotAllocSize(c->db,getKeySlot(c->argv[1]->ptr),kv,old_alloc,kvobjAllocSize(kv));
+
+    if (deleted) {
+        updateKeysizesHist(c->db, OBJ_STREAM, (int64_t) s->length + deleted, s->length); /* entries count decreased */
 
         /* Propagate the write. */
         keyModified(c,c->db,c->argv[1],kv,1);

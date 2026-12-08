@@ -13,7 +13,10 @@
 #     group's entries_read, capped at the stream length. A group created
 #     without ENTRIESREAD, at 0, $ or an explicit id, has an unknown position
 #     and no lag until a read pins its counter down (reading the first entry
-#     of a tombstone-free stream, or reaching its last entry).
+#     of a tombstone-free stream, or reaching its last entry). A stream has
+#     no sample while an entry deleted by ID lies among the entries that its
+#     laggiest group has not read yet, and that group is not behind the first
+#     entry: the subtraction would count the deleted entry.
 # Collection is gated on the stream-stats directive and reconstructed exactly
 # from RDB / replication.
 ################################################################################
@@ -50,6 +53,46 @@ proc get_info_stream_field {server field} {
     return $out
 }
 
+# Compare two stream IDs: -1, 0 or 1.
+proc stream_id_cmp {a b} {
+    lassign [split $a -] ams aseq
+    lassign [split $b -] bms bseq
+    if {$ams != $bms} { return [expr {$ams < $bms ? -1 : 1}] }
+    if {$aseq != $bseq} { return [expr {$aseq < $bseq ? -1 : 1}] }
+    return 0
+}
+
+# Whether a group whose last delivered ID is 'last' has a hole ahead: an entry
+# deleted by ID among the entries it has not read yet. A group behind the
+# first entry has none: the whole stream is ahead of it. 'info' is the XINFO
+# STREAM reply. The same test as streamLagHoleAhead() in t_stream.c.
+proc lag_hole_ahead {info last} {
+    if {[dict get $info length] == 0} { return 0 }
+    return [expr {[stream_id_cmp [dict get $info recorded-first-entry-id] $last] <= 0 &&
+                  [stream_id_cmp $last [dict get $info max-deleted-entry-id]] < 0}]
+}
+
+# Whether the max-lag sample of stream 'key' cannot be told from the keyspace.
+# The server checks the group at the root of its heap for a hole. Groups that
+# share the smallest entries-read normally share the last ID too. Counters
+# set by hand can put them at different IDs, and then they may differ on the
+# hole, while the keyspace does not show which of them is at the root.
+proc lag_row_depends_on_heap_order {server key} {
+    set info [$server xinfo stream $key]
+    set min_read {}
+    set holes {}
+    foreach g [$server xinfo groups $key] {
+        array set gi $g
+        set er $gi(entries-read)
+        if {$er ne {}} {
+            if {$min_read eq {} || $er < $min_read} { set min_read $er; set holes {} }
+            if {$er == $min_read} { lappend holes [lag_hole_ahead $info $gi(last-delivered-id)] }
+        }
+        unset gi
+    }
+    return [expr {[llength [lsort -unique $holes]] > 1}]
+}
+
 # Reconstruct a metric's expected histogram for 'dbid' directly from the
 # keyspace (the INFO-independent cross-check). Per-group metrics: for every
 # stream, read the given XINFO GROUPS field per group and bin it; a nil field
@@ -60,8 +103,10 @@ proc get_info_stream_field {server field} {
 # 'max_lag' bins the worst lag over the stream's groups of known position,
 # min(entries-added - smallest entries-read, length), from XINFO STREAM and
 # the raw entries-read of XINFO GROUPS; a stream with no such group has no
-# sample. XINFO's own lag field is never used: it estimates a lag for a group
-# of unknown position, which the row does not count.
+# sample, and neither has one whose group with the smallest entries-read has
+# a hole ahead (lag_hole_ahead). XINFO's own lag field is never used: it
+# estimates a lag for a group of unknown position, which the row does not
+# count.
 # Returns the same canonical form as get_info_stream_field.
 proc eval_stream_histogram {server dbid metric xinfo_field} {
     $server select $dbid
@@ -78,11 +123,15 @@ proc eval_stream_histogram {server dbid metric xinfo_field} {
             foreach g [$server xinfo groups $key] {
                 array set gi $g
                 set er $gi(entries-read)
-                if {$er ne {} && ($min_read eq {} || $er < $min_read)} { set min_read $er }
+                if {$er ne {} && ($min_read eq {} || $er < $min_read)} {
+                    set min_read $er
+                    set min_last $gi(last-delivered-id)
+                }
                 unset gi
             }
             if {$min_read eq {}} continue
             set info [$server xinfo stream $key]
+            if {[lag_hole_ahead $info $min_last]} continue
             set added [dict get $info entries-added]
             set lag [expr {$added > $min_read ? $added - $min_read : 0}]
             set len [dict get $info length]
@@ -114,23 +163,26 @@ proc eval_stream_histogram {server dbid metric xinfo_field} {
 
 # The max-lag row for the single stream 'key' in 'dbid' when only the groups
 # in the dict 'touched' are members, as after a lazy enable: the worst lag
-# among them, or "" if none has a known position. Binned like
-# eval_stream_histogram, from the same XINFO fields.
+# among them, or "" if none has a known position or the one that has read
+# the least has a hole ahead. Binned like eval_stream_histogram, from the
+# same XINFO fields.
 proc expected_lag_row {server dbid key touched} {
     set info [$server xinfo stream $key]
     set added [dict get $info entries-added]
     set len [dict get $info length]
-    set worst -1
+    set min_read {}
     foreach g [$server xinfo groups $key] {
         array set gi $g
-        if {[dict exists $touched $gi(name)] && $gi(entries-read) ne {}} {
-            set lag [expr {$added > $gi(entries-read) ? $added - $gi(entries-read) : 0}]
-            if {$lag > $len} { set lag $len }
-            if {$lag > $worst} { set worst $lag }
+        set er $gi(entries-read)
+        if {[dict exists $touched $gi(name)] && $er ne {} && ($min_read eq {} || $er < $min_read)} {
+            set min_read $er
+            set min_last $gi(last-delivered-id)
         }
         unset gi
     }
-    if {$worst < 0} { return "" }
+    if {$min_read eq {} || [lag_hole_ahead $info $min_last]} { return "" }
+    set worst [expr {$added > $min_read ? $added - $min_read : 0}]
+    if {$worst > $len} { set worst $len }
     return "db${dbid}_stream_distrib_streams_max_lag:[hist_label $worst]=1"
 }
 
@@ -570,6 +622,97 @@ proc test_all_stream_stats { {replMode 0} } {
         verify_streams_max_lag {$server xadd st 9-1 f v} {db0_LAG:1=1}
     }
 
+    # entries_added minus entries_read also counts an entry that was deleted
+    # by ID before the group read it. The group can never read it, so a
+    # stream whose laggiest group has such an entry ahead has no sample.
+    test "STREAM-STATS - streams_max_lag: an entry deleted ahead of the laggiest group takes the sample away $suffix" {
+        foreach del {{xdel st 10-1} {xdelex st ids 1 10-1}} {
+            verify_streams_max_lag {$server FLUSHALL} {}
+            seed_stream $server st 10
+            $server xgroup create st g 0
+            verify_streams_max_lag {$server xreadgroup group g c count 9 streams st >} {db0_LAG:1=1}
+            # Nothing is left to read, yet the counters still say 1.
+            verify_streams_max_lag {$server {*}$del} {}
+            # An XADD leaves the stream out: entry 10 is still counted.
+            verify_streams_max_lag {$server xadd st 11-1 f v} {}
+            # Reading the last entry sets entries_read to entries_added.
+            verify_streams_max_lag {$server xreadgroup group g c count 1 streams st >} {db0_LAG:0=1}
+        }
+        # XACKDEL deletes only entries that its own group has read. Here the
+        # fast group deletes one that is ahead of the slow group.
+        verify_streams_max_lag {$server FLUSHALL} {}
+        seed_stream $server st 10
+        $server xgroup create st slow 0
+        $server xgroup create st fast 0
+        $server xreadgroup group fast c count 10 streams st >
+        verify_streams_max_lag {$server xreadgroup group slow c count 2 streams st >} {db0_LAG:8=1}
+        verify_streams_max_lag {$server xackdel st fast delref ids 1 9-1} {}
+        # The slow group's next read turns its entries_read nil. It no longer
+        # counts, and the fast group, at lag 0, sets the sample.
+        verify_streams_max_lag {$server xreadgroup group slow c count 1 streams st >} {db0_LAG:0=1}
+    }
+
+    test "STREAM-STATS - streams_max_lag: a deleted entry that is not ahead of the group leaves the sample $suffix" {
+        verify_streams_max_lag {$server FLUSHALL} {}
+        seed_stream $server st 10
+        $server xgroup create st g 0
+        verify_streams_max_lag {$server xreadgroup group g c count 9 streams st >} {db0_LAG:1=1}
+        # An entry the group has read: both counters hold it.
+        verify_streams_max_lag {$server xdel st 3-1} {db0_LAG:1=1}
+        # The group's own last entry. XINFO GROUPS reports no lag here, but
+        # entry 10 is still the one entry left to read.
+        verify_streams_max_lag {$server xdel st 9-1} {db0_LAG:1=1}
+        assert_equal {} [dict get [lindex [$server xinfo groups st] 0] lag]
+    }
+
+    test "STREAM-STATS - streams_max_lag: a group behind the first entry has the whole stream left $suffix" {
+        verify_streams_max_lag {$server FLUSHALL} {}
+        seed_stream $server st 10
+        $server xgroup create st g 0
+        verify_streams_max_lag {$server xreadgroup group g c count 2 streams st >} {db0_LAG:8=1}
+        verify_streams_max_lag {$server xdel st 9-1} {}
+        # The trim passes the group: the three entries left are all ahead of
+        # it, whatever was deleted among them.
+        verify_streams_max_lag {$server xtrim st maxlen 3} {db0_LAG:2=1}
+        # The same when a delete by ID removes the first entry.
+        foreach del {{xdel st 1-1} {xackdel st g ids 1 1-1} {xdelex st ids 1 1-1}} {
+            verify_streams_max_lag {$server FLUSHALL} {}
+            seed_stream $server st 10
+            $server xgroup create st g 0
+            verify_streams_max_lag {$server xreadgroup group g c count 1 streams st >} {db0_LAG:8=1}
+            verify_streams_max_lag {$server xdel st 5-1} {}
+            # Entry 1 was the group's last one. With it gone the group is
+            # behind the first entry, and its lag is the length, 8.
+            verify_streams_max_lag {$server {*}$del} {db0_LAG:8=1}
+        }
+    }
+
+    test "STREAM-STATS - streams_max_lag: a group command moves the laggiest group across a deleted entry $suffix" {
+        verify_streams_max_lag {$server FLUSHALL} {}
+        seed_stream $server st 10
+        $server xgroup create st g 0
+        verify_streams_max_lag {$server xreadgroup group g c count 2 streams st >} {db0_LAG:8=1}
+        verify_streams_max_lag {$server xdel st 6-1} {}
+        # Past the deleted entry: lag 3.
+        verify_streams_max_lag {$server xgroup setid st g 7-1 entriesread 7} {db0_LAG:2=1}
+        # Behind it again.
+        verify_streams_max_lag {$server xgroup setid st g 2-1 entriesread 2} {}
+        # XCLAIM LASTID moves the last ID and leaves entries_read at 2: lag 8.
+        verify_streams_max_lag {$server xclaim st g c 0 1-1 lastid 8-1} {db0_LAG:8=1}
+    }
+
+    test "STREAM-STATS - streams_max_lag: XSETID MAXDELETEDID moves the deleted ID across the laggiest group $suffix" {
+        verify_streams_max_lag {$server FLUSHALL} {}
+        seed_stream $server st 10
+        $server xgroup create st g 0
+        # The group's last ID is 2-1.
+        verify_streams_max_lag {$server xreadgroup group g c count 2 streams st >} {db0_LAG:8=1}
+        # A largest deleted ID above it puts a deleted entry ahead of the group.
+        verify_streams_max_lag {$server xsetid st 10-1 maxdeletedid 6-1} {}
+        # At the group's last ID there is none ahead.
+        verify_streams_max_lag {$server xsetid st 10-1 maxdeletedid 2-1} {db0_LAG:8=1}
+    }
+
     test "STREAM-STATS - streams_max_lag: an unknown position is not a lag $suffix" {
         verify_streams_max_lag {$server FLUSHALL} {}
         seed_stream $server st 8
@@ -722,7 +865,12 @@ proc test_all_stream_stats { {replMode 0} } {
             verify_pel {} {__EVAL__ 0}
             verify_consumers {} {__EVAL__ 0}
             verify_streams_cgroups {} {__EVAL__ 0}
-            verify_streams_max_lag {} {__EVAL__ 0}
+            # The SETIDs above put groups with one entries-read at different
+            # IDs. If they differ on a hole ahead, the row follows the order
+            # of the heap, which the keyspace does not show.
+            if {![lag_row_depends_on_heap_order $server st]} {
+                verify_streams_max_lag {} {__EVAL__ 0}
+            }
         } err]} { error "seed $seed: $err" }
     }
 
@@ -794,6 +942,19 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats yes}}
             [get_info_stream_field r stream_distrib_streams_cgroups]
         assert_equal [eval_stream_histogram r 0 stream_distrib_streams_max_lag max_lag] \
             [get_info_stream_field r stream_distrib_streams_max_lag]
+    }
+
+    test "STREAM-STATS - streams_max_lag: a reload keeps out a stream with a deleted entry ahead of its group" {
+        r FLUSHALL
+        seed_stream r st 10
+        r xgroup create st g 0
+        r xreadgroup group g c count 2 streams st >
+        verify_streams_max_lag {r xdel st 9-1} {}
+        verify_streams_max_lag {r debug reload} {}
+        # A trim that passes the group brings the sample back, and it is
+        # there after a reload too.
+        verify_streams_max_lag {r xtrim st maxlen 3} {db0_LAG:2=1}
+        verify_streams_max_lag {r debug reload} {db0_LAG:2=1}
     }
 
     test "STREAM-STATS - streams_max_lag: a stream that appears whole enrols every group at once" {
@@ -1253,16 +1414,17 @@ start_server {tags {"external:skip" "needs:debug"} overrides {stream-stats no}} 
     }
 
     test "STREAM-STATS - a write that changes the stream while off starts a new generation" {
-        # The max-lag row is computed from the stream's length and
-        # entries_added. Each command here changes one of them, and the
-        # change is noted once it has happened, so the next enable starts
-        # over.
+        # The max-lag row is computed from the stream's length, entries_added,
+        # first ID and largest deleted ID. Each command here changes at least
+        # one of them, and the change is noted once it has happened, so the
+        # next enable starts over.
         foreach cmd {
             {xadd st 5-1 f v}
             {xdel st 2-1}
             {xdelex st keepref ids 1 2-1}
             {xtrim st maxlen 2}
             {xsetid st 4-1 entriesadded 9}
+            {xsetid st 4-1 maxdeletedid 3-1}
         } {
             r config set stream-stats yes
             r FLUSHALL
