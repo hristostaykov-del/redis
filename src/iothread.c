@@ -228,9 +228,25 @@ void keepClientInMainThread(client *c) {
     unbindClientFromIOThreadEventLoop(c);
     /* Update the client's data in case it was just fetched from IO thread */
     updateClientDataFromIOThread(c);
-    /* Let main thread to run it, rebind event loop and read handler */
+    /* Let main thread to run it, rebind event loop and read handler.
+     *
+     * A client with CLIENT_PENDING_ACCEPT is an exception: it gets no read
+     * handler. An IO thread performs the TLS handshake of such a client, and
+     * the main thread has not yet run the checks that follow the handshake
+     * (protected mode, authentication by client certificate), see
+     * clientAcceptHandler(). With a read handler the main thread would
+     * continue the handshake itself, or, if the handshake has already ended,
+     * execute commands of a client that has not passed these checks.
+     *
+     * Today the only caller that passes such a client is freeClient(), which
+     * closes the client right after, so the missing read handler does not
+     * matter. Code that moves such a client here and leaves it open has to
+     * clear the flag and finish the accept itself, the way
+     * processClientsFromIOThread() does. Otherwise nothing ever reads from
+     * the client and it hangs. */
     connRebindEventLoop(c->conn, server.el);
-    connSetReadHandler(c->conn, readQueryFromClient);
+    if (!(c->flags & CLIENT_PENDING_ACCEPT))
+        connSetReadHandler(c->conn, readQueryFromClient);
     c->io_flags |= CLIENT_IO_READ_ENABLED | CLIENT_IO_WRITE_ENABLED;
     c->tid = IOTHREAD_MAIN_THREAD_ID;
     freeClientDeferredObjects(c, 1); /* Free deferred objects. */
@@ -678,6 +694,20 @@ int processClientsFromIOThread(IOThread *t) {
             continue;
         }
 
+        /* The IO thread finished accepting the connection of the client (the
+         * TLS handshake), with or without success. Take the client back and
+         * complete the accept, exactly as if the main thread had accepted the
+         * connection itself: a client that is accepted successfully is then
+         * assigned to an IO thread again. */
+        if (c->flags & CLIENT_PENDING_ACCEPT &&
+            connGetState(c->conn) != CONN_STATE_ACCEPTING)
+        {
+            c->flags &= ~CLIENT_PENDING_ACCEPT;
+            keepClientInMainThread(c);
+            clientAcceptHandler(c->conn);
+            continue;
+        }
+
         /* Update some client's members while we are in main thread so we avoid
          * data races. */
         updateClientDataFromIOThread(c);
@@ -841,6 +871,19 @@ int processClientsFromMainThread(IOThread *t) {
             connSetReadHandler(c->conn, readQueryFromClient);
         }
 
+        /* The main thread left the accept of the connection (the TLS handshake)
+         * to this thread, see acceptCommonHandler(). Start it, or continue it
+         * if the client is back from the main thread, which got it with the
+         * connection unbound, see IOThreadClientsCron(). When the accept ends,
+         * clientAcceptHandler() hands the client over to the main thread.
+         * connAccept() does not call it for an accept that fails right away,
+         * so we call it. */
+        if (connGetState(c->conn) == CONN_STATE_ACCEPTING) {
+            if (connAccept(c->conn, clientAcceptHandler) == C_ERR)
+                clientAcceptHandler(c->conn);
+            continue;
+        }
+
         /* Add the client to the compression clients list. */
         if (c->compression_state != NULL &&
             c->io_thread_compression_clients_node == NULL)
@@ -929,9 +972,14 @@ void IOThreadClientsCron(IOThread *t) {
     listRewind(t->clients, &li);
     while ((ln = listNext(&li)) && iterations--) {
         client *c = listNodeValue(ln);
-        /* Mark the client as pending cron, main thread will process it. */
+        /* Mark the client as pending cron, main thread will process it. An
+         * accept in progress (the TLS handshake) is driven by the events of the
+         * connection even when read and write are disabled for the client, so
+         * its connection is unbound while the main thread has the client. The
+         * accept continues when the client returns, see
+         * processClientsFromMainThread(). */
         c->io_flags |= CLIENT_IO_PENDING_CRON;
-        enqueuePendingClientsToMainThread(c, 0);
+        enqueuePendingClientsToMainThread(c, connGetState(c->conn) == CONN_STATE_ACCEPTING);
     }
 }
 

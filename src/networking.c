@@ -1695,6 +1695,20 @@ int clientHasPendingReplies(client *c) {
 void clientAcceptHandler(connection *conn) {
     client *c = connGetPrivateData(conn);
 
+    /* An IO thread accepted the connection, see acceptCommonHandler(). The rest
+     * of the accept has to run in the main thread, so hand the client over to
+     * it. The connection is unbound from the event loop of the IO thread, since
+     * the main thread takes the client back before it calls this function
+     * again, see processClientsFromIOThread(). */
+    if (c->running_tid != IOTHREAD_MAIN_THREAD_ID) {
+        enqueuePendingClientsToMainThread(c, 1);
+        return;
+    }
+
+    /* The main thread completes the accept of a client only after it took the
+     * client back from the IO thread and cleared the flag. */
+    serverAssert(!(c->flags & CLIENT_PENDING_ACCEPT));
+
     if (connGetState(conn) != CONN_STATE_CONNECTED) {
         serverLog(LL_WARNING,
                   "Error accepting a client connection: %s (addr=%s laddr=%s)",
@@ -1823,6 +1837,19 @@ void acceptCommonHandler(connection *conn, int flags, char *ip) {
 
     /* Last chance to keep flags */
     c->flags |= flags;
+
+    /* Accepting a TLS connection means performing the TLS handshake, which
+     * costs a lot of CPU time. If an IO thread is going to handle the client
+     * anyway, let an IO thread perform the handshake as well. When the
+     * handshake ends, with or without success, the IO thread hands the client
+     * back, and the main thread completes the accept in clientAcceptHandler(). */
+    if (server.io_threads_num > 1 && connIsTLS(conn) &&
+        !isClientMustHandledByMainThread(c))
+    {
+        c->flags |= CLIENT_PENDING_ACCEPT;
+        assignClientToIOThread(c);
+        return;
+    }
 
     /* Initiate accept.
      *
@@ -4076,6 +4103,12 @@ void readQueryFromClient(connection *conn) {
     } else if (server.io_threads_num > 1) {
         atomicSetWithSync(c->pending_read, 0);
     }
+
+    /* No thread reads the commands of a client whose accept is not completed
+     * yet, see keepClientInMainThread(). The check is below the one above,
+     * since only from here on the client belongs to the thread that runs this
+     * function. */
+    serverAssert(!(c->flags & CLIENT_PENDING_ACCEPT));
 
     c->read_error = 0;
 

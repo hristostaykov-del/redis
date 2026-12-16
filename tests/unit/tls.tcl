@@ -964,3 +964,166 @@ if {$::tls} {
         }
     }
 }
+
+# With I/O threads, an I/O thread performs the TLS handshake of a client
+# connection, and the main thread then completes the accept of the client.
+if {$::tls} {
+start_server {tags {"tls" "iothreads" "external:skip"} overrides {io-threads 4}} {
+    package require tls
+
+    # The CLIENT LIST lines of all clients but the one of this test.
+    proc tls_other_clients {} {
+        set me [r client id]
+        set lines {}
+        foreach line [split [string trim [r client list]] "\n"] {
+            if {![string match "id=$me *" $line]} {lappend lines $line}
+        }
+        return $lines
+    }
+
+    proc tls_wait_for_other_clients {count} {
+        wait_for_condition 100 50 {
+            [llength [tls_other_clients]] == $count
+        } else {
+            fail "Expected $count other client(s): [tls_other_clients]"
+        }
+    }
+
+    proc tls_client_io_thread {line} {
+        assert {[regexp {io-thread=(\d+)} $line -> tid]}
+        return $tid
+    }
+
+    # Connect to the TLS port and send nothing, which leaves the TLS handshake
+    # of the new client in progress.
+    proc tls_connect_silent {} {
+        set fd [socket [srv 0 host] [srv 0 port]]
+        fconfigure $fd -translation binary
+        tls_wait_for_other_clients 1
+        return $fd
+    }
+
+    test {TLS handshake of a client is performed by an I/O thread} {
+        set connections [s total_connections_received]
+        set fd [tls_connect_silent]
+        set info [lindex [tls_other_clients] 0]
+        assert {[regexp {^id=(\d+) } $info -> id]}
+        assert {[tls_client_io_thread $info] > 0}
+        # The accept is not complete, so this is not a received connection yet.
+        assert_equal $connections [s total_connections_received]
+
+        # Keep silent long enough for the I/O thread to send the client to the
+        # main thread for the client cron, and to get it back, a few times.
+        after 500
+
+        # The handshake goes on where it was and completes. The main thread
+        # completes the accept, and the same client is served by an I/O thread.
+        ::tls::import $fd \
+            -cafile "$::tlsdir/ca.crt" \
+            -certfile "$::tlsdir/client.crt" \
+            -keyfile "$::tlsdir/client.key"
+        ::tls::handshake $fd
+        puts -nonewline $fd "PING\r\n"
+        flush $fd
+        assert_equal "+PONG" [string trim [gets $fd]]
+        assert_equal [expr {$connections + 1}] [s total_connections_received]
+        set info [lindex [tls_other_clients] 0]
+        assert_match "id=$id *" $info
+        assert {[tls_client_io_thread $info] > 0}
+
+        close $fd
+        tls_wait_for_other_clients 0
+    }
+
+    test {A TLS handshake that fails in an I/O thread is logged and the client is freed} {
+        set connections [s total_connections_received]
+        set loglines [count_log_lines 0]
+        set fd [tls_connect_silent]
+        assert {[tls_client_io_thread [lindex [tls_other_clients] 0]] > 0}
+        puts -nonewline $fd "PING\r\n"
+        flush $fd
+        wait_for_log_messages 0 {"*Error accepting a client connection*"} $loglines 100 50
+        tls_wait_for_other_clients 0
+        assert_equal $connections [s total_connections_received]
+        catch {close $fd}
+    }
+
+    test {A client that leaves during a TLS handshake in an I/O thread is freed} {
+        set fd [tls_connect_silent]
+        assert {[tls_client_io_thread [lindex [tls_other_clients] 0]] > 0}
+        close $fd
+        tls_wait_for_other_clients 0
+    }
+
+    test {CLIENT KILL closes a client whose TLS handshake is in progress in an I/O thread} {
+        set fd [tls_connect_silent]
+        set info [lindex [tls_other_clients] 0]
+        assert {[regexp {^id=(\d+) } $info -> id]}
+        assert {[tls_client_io_thread $info] > 0}
+        assert_equal 1 [r client kill id $id]
+        tls_wait_for_other_clients 0
+        # The server closed the connection.
+        assert_equal {} [read $fd]
+        assert {[eof $fd]}
+        close $fd
+    }
+
+    test {timeout closes a client whose TLS handshake is in progress in an I/O thread} {
+        set fd [tls_connect_silent]
+        assert {[tls_client_io_thread [lindex [tls_other_clients] 0]] > 0}
+        r config set timeout 1
+        # Polling keeps the connection of this test from being idle.
+        tls_wait_for_other_clients 0
+        r config set timeout 0
+        assert_equal {} [read $fd]
+        assert {[eof $fd]}
+        close $fd
+    }
+
+    test {Client certificate auto-authentication works after a TLS handshake in an I/O thread} {
+        r ACL SETUSER {Client-only} on >clientpass allcommands allkeys
+        r CONFIG SET tls-auth-clients-user CN
+        set c [redis [srv 0 host] [srv 0 port] 0 1]
+        assert_equal "Client-only" [$c ACL WHOAMI]
+        assert {[tls_client_io_thread [$c client info]] > 0}
+        $c close
+        r CONFIG SET tls-auth-clients-user off
+        r ACL DELUSER {Client-only}
+        tls_wait_for_other_clients 0
+    }
+
+    # Protected mode denies only a client that connects from a non-loopback
+    # address, so the test needs such an address of this machine. Without one
+    # the test is not defined, so that it is not reported as passed.
+    set myaddr [get_nonloopback_addr]
+    if {$myaddr != "" && ![string match {127.*} $myaddr]} {
+        test {Protected mode denies a client after a TLS handshake in an I/O thread} {
+            # The server has to listen on that address.
+            set oldbind [lindex [r config get bind] 1]
+            r config set bind "* -::*"
+            set rejected [s rejected_connections]
+            set c [get_nonloopback_client]
+            catch {$c ping} err
+            assert_match {*DENIED*} $err
+            assert_equal [expr {$rejected + 1}] [s rejected_connections]
+            tls_wait_for_other_clients 0
+            r config set bind $oldbind
+        }
+    } elseif {$::verbose} {
+        puts "Skipping the protected mode test, this machine has no non-loopback address."
+    }
+
+    test {Many clients connect at once with the TLS handshake in the I/O threads} {
+        set connections [s total_connections_received]
+        set clients {}
+        for {set j 0} {$j < 100} {incr j} {
+            lappend clients [redis [srv 0 host] [srv 0 port] 1 1]
+        }
+        foreach c $clients {$c ping}
+        foreach c $clients {assert_equal PONG [$c read]}
+        assert_equal [expr {$connections + 100}] [s total_connections_received]
+        foreach c $clients {$c close}
+        tls_wait_for_other_clients 0
+    }
+}
+}
