@@ -691,3 +691,63 @@ start_server {tags {"modules bitmap bitmap-roaring needs:debug external:skip clu
         assert_equal 2 [r del bitmap:module-boundary bitmap:module-string]
     }
 }
+
+# With I/O threads, an I/O thread performs the TLS handshake of a client, and
+# the main thread then completes the accept of the client.
+if {$::tls} {
+start_server {tags {"modules" "iothreads" "external:skip"} overrides {io-threads 4}} {
+    package require tls
+    r module load $testmodule
+
+    test {RM_GetClientCertificate returns no certificate while an I/O thread accepts the client} {
+        # A client that connects and sends nothing: an I/O thread waits for the
+        # start of its TLS handshake.
+        set fd [socket [srv 0 host] [srv 0 port]]
+        fconfigure $fd -translation binary
+        lassign [fconfigure $fd -sockname] addr - port
+        wait_for_condition 100 50 {
+            [regexp "id=(\\d+) addr=$addr:$port " [r client list] -> id]
+        } else {
+            fail "The new client is not in CLIENT LIST"
+        }
+
+        # The main thread sleeps inside the transaction. Meanwhile the I/O
+        # thread completes the handshake, so the client has a certificate when
+        # the main thread asks for it, but the main thread has not completed
+        # the accept of the client yet.
+        set loglines [count_log_lines 0]
+        set rd [redis_deferring_client]
+        $rd multi
+        $rd debug log "transaction started"
+        $rd debug sleep 1
+        $rd test.getclientcert $id
+        $rd exec
+        wait_for_log_messages 0 {"*DEBUG LOG: transaction started*"} $loglines 100 50
+        ::tls::import $fd \
+            -cafile "$::tlsdir/ca.crt" \
+            -certfile "$::tlsdir/client.crt" \
+            -keyfile "$::tlsdir/client.key"
+        ::tls::handshake $fd
+
+        # The reply of MULTI, and one reply for each of the three commands that
+        # it queued.
+        assert_equal {OK} [$rd read]
+        assert_equal {QUEUED} [$rd read]
+        assert_equal {QUEUED} [$rd read]
+        assert_equal {QUEUED} [$rd read]
+
+        # The reply of EXEC has one element for each queued command: OK for
+        # DEBUG LOG, OK for DEBUG SLEEP, and an empty element for
+        # TEST.GETCLIENTCERT, which means that no certificate was returned.
+        assert_equal {OK OK {}} [$rd read]
+        $rd close
+
+        # Once the accept is completed, the certificate is returned.
+        puts -nonewline $fd "PING\r\n"
+        flush $fd
+        assert_equal "+PONG" [string trim [gets $fd]]
+        assert_match {*BEGIN CERTIFICATE*} [r test.getclientcert $id]
+        close $fd
+    }
+}
+}

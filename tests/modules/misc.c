@@ -303,13 +303,18 @@ int test_redisversion(RedisModuleCtx *ctx, RedisModuleString **argv, int argc){
     return REDISMODULE_OK;
 }
 
+/* TEST.GETCLIENTCERT [<client-id>]
+ *
+ * The certificate of the calling client, or of the client with the given ID. */
 int test_getclientcert(RedisModuleCtx *ctx, RedisModuleString **argv, int argc)
 {
-    (void) argv;
-    (void) argc;
+    if (argc > 2) return RedisModule_WrongArity(ctx);
 
-    RedisModuleString *cert = RedisModule_GetClientCertificate(ctx,
-            RedisModule_GetClientId(ctx));
+    long long id = RedisModule_GetClientId(ctx);
+    if (argc == 2 && RedisModule_StringToLongLong(argv[1], &id) != REDISMODULE_OK)
+        return RedisModule_ReplyWithError(ctx, "ERR invalid client id");
+
+    RedisModuleString *cert = RedisModule_GetClientCertificate(ctx, id);
     if (!cert) {
         RedisModule_ReplyWithNull(ctx);
     } else {

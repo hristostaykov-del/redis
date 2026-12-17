@@ -11503,12 +11503,30 @@ int RM_RedactClientCommandArgument(RedisModuleCtx *ctx, int pos) {
  * - Connection ID does not exist
  * - Connection is not a TLS connection
  * - Connection is a TLS connection but no client certificate was used
+ * - Connection is a TLS connection that an I/O thread has not finished
+ *   accepting yet (the TLS handshake is in progress)
  */
 RedisModuleString *RM_GetClientCertificate(RedisModuleCtx *ctx, uint64_t client_id) {
     client *c = lookupClientByID(client_id);
     if (c == NULL) return NULL;
 
-    sds cert = connGetPeerCert(c->conn);
+    /* An IO thread may be running the client: it reads and writes on the
+     * connection, and before that it performs the TLS handshake. Pause the
+     * thread to access the client and the connection safely. */
+    int tid = c->running_tid, paused = 0;
+    if (tid != IOTHREAD_MAIN_THREAD_ID &&
+        (pthread_equal(server.main_thread_id, pthread_self()) || moduleThreadHoldsGIL()))
+    {
+        paused = 1;
+        pauseIOThread(tid);
+    }
+
+    /* The client has no certificate until its accept is completed, see
+     * clientAcceptHandler(). */
+    sds cert = NULL;
+    if (!(c->flags & CLIENT_PENDING_ACCEPT)) cert = connGetPeerCert(c->conn);
+
+    if (paused) resumeIOThread(tid);
     if (!cert) return NULL;
 
     RedisModuleString *s = createObject(OBJ_STRING, cert);
