@@ -1125,5 +1125,28 @@ start_server {tags {"tls" "iothreads" "external:skip"} overrides {io-threads 4}}
         foreach c $clients {$c close}
         tls_wait_for_other_clients 0
     }
+
+    test {Clients keep connecting and leaving with the TLS handshake in the I/O threads} {
+        # Every client connection of the benchmark runs one command (-k 0), so
+        # TLS handshakes are in progress all the time. Ten times per second an
+        # I/O thread hands some of its clients over to the main thread, clients
+        # in the middle of the handshake included, see IOThreadClientsCron().
+        # Such a handshake has to stop while the main thread has the client and
+        # to continue when the client returns, or the server crashes on an
+        # assertion.
+        #
+        # The test depends on timing: it catches the problem only when a
+        # handshake message arrives while its client is with the main thread.
+        set connections [s total_connections_received]
+        set cmd [redisbenchmark [srv 0 host] [srv 0 port] "-c 50 -n 1000 -k 0 -t ping_inline -q"]
+        # The benchmark warns on stderr that keepalive is disabled. With stderr
+        # redirected, exec fails only when the benchmark does.
+        if {[catch {exec {*}$cmd 2>@1} err]} {
+            fail "redis-benchmark failed: $err"
+        }
+        assert_equal PONG [r ping]
+        assert {[s total_connections_received] >= $connections + 1000}
+        tls_wait_for_other_clients 0
+    }
 }
 }
